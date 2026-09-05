@@ -6,3 +6,5 @@ __pycache__/
 infra/sandbox-bridge/node_modules/
 infra/sandbox-bridge/.wrangler/
 infra/sandbox-bridge/.dev.vars
+.pytest_cache/
+.ruff_cache/

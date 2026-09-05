@@ -1,0 +1,146 @@
+"""`$HERDR_PLUGIN_CONFIG_DIR/config.toml` + env overrides.
+
+Secrets: `bridge_key` (env `CF_BRIDGE_KEY`) and `openrouter_key` (env `OPENROUTER_API_KEY`).
+Non-secrets: `bridge_url` (`CF_BRIDGE_URL`), `model` (`CF_AGENT_MODEL`). Env wins over file.
+The file must not be group/world readable (ssh semantics). `Config.redacted()` is the only
+printable form; `str`/`repr` never contain key values, and neither does any exception raised
+here.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+DEFAULT_MODEL = "openrouter/anthropic/claude-sonnet-4.6"
+CONFIG_NAME = "config.toml"
+
+SECRETS = ("bridge_key", "openrouter_key")
+REQUIRED = ("bridge_url", "bridge_key", "openrouter_key")
+ENV_NAMES = {
+    "bridge_url": "CF_BRIDGE_URL",
+    "bridge_key": "CF_BRIDGE_KEY",
+    "openrouter_key": "OPENROUTER_API_KEY",
+    "model": "CF_AGENT_MODEL",
+}
+
+Source = Literal["file", "env"]
+REDACTED = "<redacted>"
+
+
+class ConfigError(Exception):
+    pass
+
+
+class MissingSecret(ConfigError):
+    """A required key is absent from both the file and the environment."""
+
+    def __init__(self, name: str, path: Path):
+        self.name = name
+        self.path = path
+        super().__init__(f"missing {name}: set it in {path} or via env {ENV_NAMES[name]}")
+
+
+@dataclass(repr=False)
+class Config:
+    bridge_url: str
+    bridge_key: str
+    openrouter_key: str
+    model: str = DEFAULT_MODEL
+    path: Path | None = None
+    _sources: dict[str, Source] = field(default_factory=dict)
+
+    def sources(self) -> dict[str, Source]:
+        """Which source (`file` | `env`) each secret came from, by field name."""
+        return {name: self._sources[name] for name in SECRETS if name in self._sources}
+
+    def redacted(self) -> dict[str, Any]:
+        return {
+            "bridge_url": self.bridge_url,
+            "bridge_key": REDACTED,
+            "openrouter_key": REDACTED,
+            "model": self.model,
+            "path": None if self.path is None else str(self.path),
+            "sources": self.sources(),
+        }
+
+    def __repr__(self) -> str:
+        r = self.redacted()
+        body = ", ".join(f"{k}={v!r}" for k, v in r.items())
+        return f"Config({body})"
+
+    __str__ = __repr__
+
+
+def config_dir(env: dict[str, str] | None = None) -> Path:
+    env = os.environ if env is None else env
+    d = env.get("HERDR_PLUGIN_CONFIG_DIR")
+    if not d:
+        raise ConfigError("HERDR_PLUGIN_CONFIG_DIR is not set")
+    return Path(d)
+
+
+def _ensure_dir(d: Path) -> None:
+    """Create with 0700 on first use; tighten an existing dir that is looser than that."""
+    if not d.exists():
+        d.mkdir(parents=True, mode=0o700)
+        os.chmod(d, 0o700)  # mkdir mode is subject to umask
+        return
+    if not d.is_dir():
+        raise ConfigError(f"{d} is not a directory")
+    if stat.S_IMODE(d.stat().st_mode) & 0o077:
+        os.chmod(d, 0o700)
+
+
+def _read_file(path: Path) -> dict[str, Any]:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return {}
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise ConfigError(f"{CONFIG_NAME} is group/world readable; chmod 600 {path}")
+    try:
+        with path.open("rb") as f:
+            data = tomllib.load(f)
+    except tomllib.TOMLDecodeError as exc:
+        # TOMLDecodeError carries line/col and a short excerpt of the offending token; that is
+        # never a full key, but to be safe report only the position.
+        raise ConfigError(f"{path}: invalid TOML ({exc.__class__.__name__})") from None
+    for name in ENV_NAMES:
+        if name in data and not isinstance(data[name], str):
+            raise ConfigError(f"{path}: {name} must be a string")
+    return data
+
+
+def load(config_dir_: str | Path | None = None, *, env: dict[str, str] | None = None) -> Config:
+    env = os.environ if env is None else env
+    d = Path(config_dir_) if config_dir_ is not None else config_dir(env)
+    _ensure_dir(d)
+    path = d / CONFIG_NAME
+    data = _read_file(path)
+
+    values: dict[str, str] = {}
+    sources: dict[str, Source] = {}
+    for name, env_name in ENV_NAMES.items():
+        if env.get(env_name):
+            values[name] = env[env_name]
+            sources[name] = "env"
+        elif data.get(name):
+            values[name] = data[name]
+            sources[name] = "file"
+    for name in REQUIRED:
+        if name not in values:
+            raise MissingSecret(name, path)
+
+    return Config(
+        bridge_url=values["bridge_url"],
+        bridge_key=values["bridge_key"],
+        openrouter_key=values["openrouter_key"],
+        model=values.get("model", DEFAULT_MODEL),
+        path=path,
+        _sources={k: sources[k] for k in SECRETS},
+    )

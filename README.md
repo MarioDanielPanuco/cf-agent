@@ -1,47 +1,167 @@
-# cf-agent
+# cf-agent — OpenCode in a Cloudflare Sandbox, as a Herdr pane
 
-Run a coding agent (OpenCode via OpenRouter) on a disposable Cloudflare Sandbox and get the
-diff back. Nothing runs locally except HTTP calls.
+A [Herdr](https://herdr.dev) plugin (Python) that opens [OpenCode](https://opencode.ai)
+(via OpenRouter) inside a disposable [Cloudflare Sandbox](https://developers.cloudflare.com/sandbox/)
+as a Herdr pane. Your current git worktree is mirrored into the sandbox; when the session ends
+the changes come back as a patch and are `git apply`'d to the worktree. Nothing runs locally
+except the plugin process.
 
 ```
-laptop ──HTTP──▶ Sandbox Bridge (Worker) ──▶ Sandbox (Firecracker VM)
-                                               ├─ git clone <repo>
-                                               ├─ opencode run --auto  ──▶ OpenRouter
-                                               └─ git diff  ──▶ back to laptop
+Herdr (local)                                    Cloudflare
+┌───────────────────────────────┐                ┌──────────────────────────┐
+│ action open ─ plugin.pane.open┼──────────────▶ │ Sandbox Bridge (Worker)  │
+│ pane: python -m cf_agent pane │◀── wss /pty ──▶│   /session /pty /exec    │
+│   raw tty <-> PtyConn         │                │   /file                  │
+│   HERDR_AGENT=opencode        │                │ Sandbox (Firecracker VM) │
+│ action destroy                │── exec diff ──▶│   /workspace/repo        │
+│ event pane.closed ────────────┼── pull, DELETE▶│   opencode ─▶ OpenRouter │
+│ startup sweep                 │── DELETE ─────▶│                          │
+└───────────────────────────────┘                └──────────────────────────┘
 ```
 
-## Layout
+Each sandbox lives exactly as long as one pane. It is pulled exactly once, at teardown,
+under a per-worktree lock, by whichever of three paths gets there first: pane self-exit
+(you quit OpenCode and the shell), the `pane.closed` hook (you closed the pane), or an
+explicit `destroy` action. The startup sweep only deletes.
 
-- `src/cf_agent/bridge.py` — `BridgeClient`, an httpx wrapper over the
-  [bridge HTTP API](https://developers.cloudflare.com/sandbox/bridge/http-api/):
-  create / destroy / exec (SSE, streamed) / read_file / write_file / persist.
-- `src/cf_agent/cli.py` — the `cf-agent` command. One exec does the whole lifecycle.
-- `infra/sandbox-bridge/` — the deployed Worker (29-line shim over `@cloudflare/sandbox/bridge`)
-  plus the `Dockerfile` that defines what every sandbox boots with.
-- `infra/docker-sudo` — wrapper for `WRANGLER_DOCKER_BIN` when the user isn't in the docker group.
+Design: `docs/superpowers/specs/2026-09-04-herdr-cloudflare-mvp-design.md`.
 
-## Setup
+## Install (dev, linked plugin)
+
+Requires Herdr ≥ 0.8.2, Python ≥ 3.12, [uv](https://docs.astral.sh/uv/), git, and a deployed
+bridge (see "Deploying the bridge").
 
 ```sh
-uv sync
-export CF_BRIDGE_URL=https://cloudflare-sandbox-bridge.<subdomain>.workers.dev
-export CF_BRIDGE_KEY=...        # the SANDBOX_API_KEY Worker secret
-export OPENROUTER_API_KEY=...   # use a spend-capped key
+git clone <this repo> ~/Dev/cf-agent && cd ~/Dev/cf-agent
+uv sync                      # `herdr plugin link` never runs the manifest's [[build]] hook
+herdr plugin link "$PWD"
+herdr plugin list            # mdpan.cf-sandbox should be listed and enabled
 ```
 
-## Use
+`herdr plugin install` (from a tagged GitHub repo) runs `uv sync --no-dev` for you via the
+`[[build]]` hook; `uv` must be on the PATH of the shell Herdr was started from.
+
+## Config
+
+Print the plugin's config directory and create `config.toml` there, mode `0600`:
 
 ```sh
-uv run cf-agent \
-  --repo https://github.com/you/repo \
-  --task "Add a benchmark for the parser; don't touch src/." \
-  --setup "uv sync --group dev" \
-  --out change.diff
+d="$(herdr plugin config-dir mdpan.cf-sandbox)"; mkdir -p "$d"; chmod 700 "$d"
+$EDITOR "$d/config.toml"; chmod 600 "$d/config.toml"
 ```
 
-Agent output streams to stderr; the diff (tracked + untracked, via `git add -N`) goes to
-stdout or `--out`. The OpenRouter key is exported inline for the single exec and never
-written inside the sandbox. `--keep` skips destroy for debugging.
+```toml
+bridge_url = "https://cloudflare-sandbox-bridge.<sub>.workers.dev"
+bridge_key = "..."            # or env CF_BRIDGE_KEY   (the SANDBOX_API_KEY Worker secret)
+openrouter_key = "..."        # or env OPENROUTER_API_KEY; use a spend-capped key
+model = "openrouter/anthropic/claude-sonnet-4.6"
+```
+
+Env vars override file values (`CF_BRIDGE_URL`, `CF_BRIDGE_KEY`, `OPENROUTER_API_KEY`,
+`CF_AGENT_MODEL`). A `config.toml` that is group- or world-readable is refused with
+`config.toml is group/world readable; chmod 600 <path>`. Every action's first stdout line is
+`CF_AGENT_RESULT: {json}` naming which source (`file` or `env`) each secret came from; no
+output, notification, state file, or exception ever contains a key value.
+
+## Keybinding (your `~/.config/herdr/config.toml`, not the manifest)
+
+Manifest keybindings are not honoured by Herdr; add them to your own config and run
+`herdr server reload-config`:
+
+```toml
+[[keys.command]]
+key = "prefix+o"
+type = "plugin_action"
+command = "mdpan.cf-sandbox.open"
+description = "Cloudflare sandbox: open OpenCode"
+
+[[keys.command]]
+key = "prefix+shift+o"
+type = "plugin_action"
+command = "mdpan.cf-sandbox.destroy"
+description = "Cloudflare sandbox: pull diff and destroy"
+```
+
+(`prefix+b` is Herdr's own `toggle_sidebar`; pick keys that are free in your setup.)
+
+From a shell, the same actions run against the currently focused pane's worktree with the
+bare action id, not the qualified one:
+
+```sh
+herdr plugin action invoke open --plugin mdpan.cf-sandbox
+herdr plugin action invoke destroy --plugin mdpan.cf-sandbox
+herdr plugin log list --plugin mdpan.cf-sandbox   # CF_AGENT_RESULT line + notifications
+```
+
+## Verbs (`python -m cf_agent <verb>` from the plugin's `.venv`)
+
+| verb          | who runs it              | what it does |
+|---------------|--------------------------|--------------|
+| `open`        | action                   | Resolve the worktree (workspace cwd's `git rev-parse --show-toplevel`; the focused pane's toplevel only if it lies outside it), refuse if a record for it is alive / provisioning / ready / self-exiting / destroying, retry orphan DELETEs, write `status=provisioning` + a launch claim, then `plugin.pane.open` a split to the right with `HERDR_AGENT=opencode`, `CF_AGENT_WORKTREE`, `CF_AGENT_LAUNCH`. |
+| `pane`        | pane entrypoint          | Installs SIGHUP/SIGTERM handlers before importing anything heavy, checks the claim (exit 3 on mismatch), creates the sandbox (exit 2 + pool stats when the pool is full), mirrors the worktree (tar → `/workspace/repo`, baseline commit + tag), opens the PTY with the OpenRouter key in the session env, types `clear && opencode`. On remote exit: pull → `git apply --check` → apply → DELETE. On pane close (stdin EOF): writes `status=killed` and exits at once; the hook finishes. On a lost link: `Enter` reconnects (`opencode -c`), `q` pulls and destroys. |
+| `pane-closed` | `pane.closed` event      | Exits within ~30 ms when the closed pane is not ours. Otherwise, under the worktree lock: pull (patch always written; applied only if `--check` passes) then DELETE; a `self_exiting` record with a live pid is left alone, with a dead pid it resumes from `last_patch` without re-diffing. |
+| `destroy`     | action                   | If the pane is alive: `status=destroying`, `plugin.pane.close`, wait ≤ 2 s for the pid. Then pull → apply-if-check-passes → DELETE (explicit choice: DELETE even if the pull failed). |
+| `sweep`       | startup (≤ 20 s)         | Retry orphan DELETEs; DELETE (no pull) every sandbox whose pane pid is dead; prune patch files older than 30 days. |
+| `status`      | plain CLI                | Records (redacted) + `pool_stats()` as JSON. Needs no Herdr context. |
+| `run`         | plain CLI (legacy)       | The original one-shot `cf-agent --repo <url> --task <prompt>`; also reachable as `cf-agent run …`. |
+
+State lives under `$HERDR_PLUGIN_STATE_DIR`: `boxes/<key>.json` (+ `.lock`), `panes/<pane_id>`,
+and `patches/<key>-<utc>-<rand>.patch` (mode 0600). Patch files are always kept until the sweep
+prunes them after 30 days, so a conflicting patch can be applied by hand:
+`git apply --3way <patch>`.
+
+Teardown invariants: a sandbox is DELETEd only after a pull that returned ok (changed or not)
+or when you explicitly chose `destroy`; a record is removed only after DELETE returned 2xx/404,
+otherwise it becomes `orphan` and is retried at the start of every verb; the worktree is
+modified only by `git apply` after `git apply --check` passed.
+
+## Known limits
+
+- **`max_instances = 3`** on the bridge caps concurrent panes at 3. When the pool is full every
+  call, including DELETE, returns 503 `capacity_exceeded`: the pane prints the pool stats and
+  exits 2 before any sandbox exists, and a DELETE that hits 503 leaves the record `orphan`,
+  retried at the start of the next verb (60 s backoff). Raising the cap is a redeploy of the
+  Worker (`infra/sandbox-bridge/wrangler.jsonc`).
+- **Work is lost on Herdr restart.** Sandboxes do not survive across Herdr sessions: the startup
+  sweep DELETEs every sandbox whose pane process is dead *without pulling*, and a sandbox with
+  no open PTY is evicted (with `/workspace` wiped) ~6.5 min after its last activity anyway.
+  Quit OpenCode (or run `destroy`) before quitting Herdr if you want the diff.
+- Idle eviction is held off by a resize keepalive every 45 s over the PTY socket. If the 8-minute
+  e2e shows eviction anyway, the fallback is an additional `box.run("true")` every 45 s.
+- The mirror ships `git ls-files --cached --others --exclude-standard` minus `.git`, gitlinks
+  (submodules are skipped with a warning), and the deny list (`.env`, `.env.*`, `*.pem`,
+  `id_rsa*`), capped at 32 MiB. A repo-level `opencode.json` is merged with `model` set.
+- `git apply --3way` is tried only when the plain `--check` fails; it cannot help for files that
+  were modified-but-uncommitted locally at push time (their preimage blobs are not in the local
+  object database). The patch is kept either way.
+- The OpenRouter key is readable by any same-user process inside the sandbox for the life of the
+  PTY session (single-tenant, per-pane session; keepalive/pull/destroy execs never carry it).
+- Deny-list matching survives non-ASCII paths, but the exclude pathspec for a path whose name
+  is not valid UTF-8 cannot be round-tripped through the bridge's JSON argv, so a denied file
+  under such a directory would still be included in the pulled patch. Keep secrets out of
+  directories with invalid-UTF-8 names.
+- `opencode -c` on reconnect is unverified against OpenCode 1.18.29; if the TUI rejects it, type
+  `opencode` by hand.
+- Linux and macOS only. The OpenCode footer wraps at narrow split widths (cosmetic).
+
+## End-to-end check (manual, before tagging)
+
+`scripts/e2e.sh` prints the checklist and runs the non-interactive parts (`sweep`, `status`,
+`open` on a throwaway clone of a small public repo). Steps that need a human at the terminal
+are printed, not automated:
+
+```sh
+CF_E2E_REPO=https://github.com/octocat/Hello-World scripts/e2e.sh
+```
+
+Checklist: link the plugin; `open` on the throwaway repo; confirm the pane header shows the
+resolved worktree and that `CF_AGENT_LAUNCH` reached the pane (no "stale launch" exit 3);
+type a prompt in OpenCode; quit OpenCode and the shell → the pane self-exits, pulls and
+destroys (patch path in the summary); reopen and close the pane from Herdr mid-session → the
+hook pulls and DELETEs (notification); kill the local network briefly → "connection lost",
+`Enter` reconnects; leave a pane idle 8 minutes with resize-only keepalive and confirm
+`/workspace/repo` survives; verify `herdr plugin install` from a throwaway GitHub repo (the
+build hook does not run on `link`).
 
 ## Deploying the bridge
 
@@ -53,11 +173,16 @@ WRANGLER_DOCKER_BIN=$PWD/../docker-sudo npx wrangler deploy
 ```
 
 First deploy needs ~1 min in `provisioning` before sandboxes start
-(`npx wrangler containers list`).
+(`npx wrangler containers list`). The image bakes in OpenCode 1.18.29.
 
-## Known behaviour (2026-09-04)
+## Development
 
-- `standard-1` reports 1 CPU / 4 GiB inside the VM.
-- Workspace state was lost once after ~10 min idle; do the whole task in one exec.
-- The sandbox user can't write `/usr/local/share/uv`; the CLI sets `UV_PYTHON_INSTALL_DIR`.
-- A resolvent-sized task on claude-sonnet-4.6 cost ~$0.54 and took ~3.5 min.
+```sh
+uv sync
+uv run pytest -q            # no network
+uv run ruff check && uv run ruff format --check
+```
+
+Layout: `src/cf_agent/{provider,bridge,pty,mirror,state,config,agent,cli}.py`,
+`__main__.py` (signal handlers before heavy imports for `pane`; fast exit for `pane-closed`),
+`herdr-plugin.toml`, `scripts/e2e.sh`, `infra/` (bridge Worker + Dockerfile).

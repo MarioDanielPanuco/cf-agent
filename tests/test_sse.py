@@ -8,7 +8,7 @@ def b64(s: str) -> str:
 
 
 def test_parse_sse_events():
-    raw = f"event: stdout\ndata: {b64('hi\n')}\n\nevent: exit\ndata: {{\"exit_code\":0}}\n\n"
+    raw = f'event: stdout\ndata: {b64("hi\n")}\n\nevent: exit\ndata: {{"exit_code":0}}\n\n'
     evs = list(parse_sse(raw.splitlines()))
     assert evs == [("stdout", b64("hi\n")), ("exit", '{"exit_code":0}')]
 

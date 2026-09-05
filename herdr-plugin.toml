@@ -1,0 +1,37 @@
+id = "mdpan.cf-sandbox"
+name = "Cloudflare Sandbox"
+version = "0.1.0"
+min_herdr_version = "0.8.2"
+platforms = ["linux", "macos"]
+
+# `sh -c` on purpose (not `bash -lc`): a login shell sources ~/.profile, whose output would
+# pollute the pane header and the CF_AGENT_RESULT line, could exec tmux/zsh and hijack the
+# pane, and whose stale OPENROUTER_API_KEY exports would silently override config.
+
+[[build]]
+command = ["sh", "-c", "uv sync --no-dev"]          # cwd is the plugin root; uv must be on PATH
+
+[[startup]]
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/.venv/bin/python\" -m cf_agent sweep"]
+
+[[actions]]
+id = "open"
+title = "Open OpenCode in Cloudflare sandbox"
+contexts = ["workspace", "pane"]
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/.venv/bin/python\" -m cf_agent open"]
+
+[[actions]]
+id = "destroy"
+title = "Pull diff and destroy Cloudflare sandbox"
+contexts = ["workspace", "pane"]
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/.venv/bin/python\" -m cf_agent destroy"]
+
+[[panes]]
+id = "opencode"
+title = "OpenCode (Cloudflare)"
+placement = "split"
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/.venv/bin/python\" -m cf_agent pane"]
+
+[[events]]
+on = "pane.closed"
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/.venv/bin/python\" -m cf_agent pane-closed"]
