@@ -1,0 +1,20 @@
+[project]
+name = "cf-agent"
+version = "0.1.0"
+description = "Run a coding agent on a disposable Cloudflare Sandbox via the Sandbox Bridge HTTP API."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["httpx>=0.27", "click>=8.1"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff"]
+
+[project.scripts]
+cf-agent = "cf_agent.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
