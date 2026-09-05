@@ -371,7 +371,13 @@ def _deliver(
 
 
 def pull_into(
-    store: StateStore, key: str, box: Box, worktree: str, *, model: str = ""
+    store: StateStore,
+    key: str,
+    box: Box,
+    worktree: str,
+    *,
+    model: str = "",
+    exec_timeout: int | None = None,
 ) -> mirror.PullResult:
     """`mirror.pull` + deliver (per `record.deliver`) + record `last_patch` / `pull_failed`.
     Caller holds the key lock."""
@@ -379,7 +385,14 @@ def pull_into(
     # No record (unreachable today: every caller holds the lock with a live record) must
     # never apply into the worktree: the patch is written and kept, nothing else.
     mode = rec.deliver if rec is not None else "pr"
-    res = mirror.pull(box, Path(worktree), patch_dir(store), key=key, apply=mode == "apply")
+    res = mirror.pull(
+        box,
+        Path(worktree),
+        patch_dir(store),
+        key=key,
+        apply=mode == "apply",
+        exec_timeout=exec_timeout,
+    )
     if res.error:
 
         def fail(rec: Record | None) -> Record | None:
@@ -441,11 +454,22 @@ def delete_or_orphan(store: StateStore, key: str, backend: Backend, rec: Record)
     return f"DELETE failed; sandbox {rec.sandbox_id} marked orphan, retried on the next verb"
 
 
-def retry_orphans(store: StateStore, backend: Backend) -> list[str]:
-    """Retry every due `orphan` DELETE. Returns one line per attempt."""
+def retry_orphans(
+    store: StateStore, backend: Backend, *, budget_s: float | None = None
+) -> list[str]:
+    """Retry every due `orphan` DELETE. Returns one line per attempt.
+
+    `budget_s` bounds the sweep by wall clock: with several stuck orphans each DELETE costs
+    a full bridge round trip, and a caller that promised an immediate answer (the MCP
+    handlers) must not pay minutes of unrelated latency before its own work starts. The
+    orphans left over are retried on the next verb, as always.
+    """
     out: list[str] = []
     now = time.time()
+    deadline = None if budget_s is None else time.monotonic() + budget_s
     for key, rec in store.records():
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         if rec.status != Status.ORPHAN:
             continue
         if rec.next_retry_at is not None and rec.next_retry_at > now:
@@ -466,6 +490,7 @@ def teardown(
     *,
     explicit: bool,
     model: str = "",
+    exec_timeout: int | None = None,
 ) -> str:
     """pull → apply-if-check-passes → DELETE, under the key lock.
 
@@ -480,7 +505,14 @@ def teardown(
         elif rec.last_patch is not None:
             summary = resume_apply(store, key, rec, model=model)
         elif rec.sandbox_id:
-            res = pull_into(store, key, backend.box(rec.sandbox_id), rec.worktree, model=model)
+            res = pull_into(
+                store,
+                key,
+                backend.box(rec.sandbox_id),
+                rec.worktree,
+                model=model,
+                exec_timeout=exec_timeout,
+            )
             summary = _summary(res)
             if res.error and not explicit and not res.repo_missing:
                 return summary + "; sandbox kept, run destroy"
@@ -1048,6 +1080,18 @@ def status_cmd(as_json: bool) -> None:
     else:
         err = stats.get("error", str(stats)) if isinstance(stats, dict) else str(stats)
         click.echo(f"pool: unavailable ({err})")
+
+
+# -- mcp ----------------------------------------------------------------------------------
+
+
+@cli.command("mcp")
+def mcp_cmd() -> None:
+    """Serve the cf-agent MCP server over stdio (same as the `cf-agent-mcp` script)."""
+    # Imported here, not at module scope: cf_agent.mcp_server imports this module.
+    from . import mcp_server
+
+    mcp_server.main()
 
 
 # ---------------------------------------------------------------- legacy one-shot `run`

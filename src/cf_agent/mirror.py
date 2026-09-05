@@ -239,11 +239,12 @@ def push(box: Box, worktree: Path, *, model: str, deny: tuple[str, ...] = DENY) 
 # ---------------------------------------------------------------- pull
 
 
-def _run_retry_lock(box: Box, script: str) -> ExecResult:
-    res = box.run(script)
+def _run_retry_lock(box: Box, script: str, timeout: int | None = None) -> ExecResult:
+    kw = {} if timeout is None else {"timeout": timeout}
+    res = box.run(script, **kw)
     if not res.ok and b"index.lock" in res.stderr_bytes:
         time.sleep(INDEX_LOCK_RETRY_S)
-        res = box.run(script)
+        res = box.run(script, **kw)
     return res
 
 
@@ -305,9 +306,14 @@ def pull(
     deny: tuple[str, ...] = DENY,
     key: str | None = None,
     apply: bool = True,
+    exec_timeout: int | None = None,
 ) -> PullResult:
     """Diff the sandbox against its baseline into a patch file; apply it unless `apply=False`
-    (deliver=pr: the caller commits it elsewhere and the worktree stays untouched)."""
+    (deliver=pr: the caller commits it elsewhere and the worktree stays untouched).
+
+    `exec_timeout` (seconds) bounds each remote exec; the default (None) keeps the bridge's
+    own 600 s. Callers that must answer promptly — the MCP handlers — pass a smaller one.
+    """
     top = _toplevel(Path(worktree))
     key = key or worktree_key(top)
     prefix = f"{REPO_MISSING_GUARD}; cd {REPO_DIR} && git add -A -N && "
@@ -315,7 +321,9 @@ def pull(
         # `-c core.quotePath=false` + `-z`: paths arrive as exact bytes, NUL-separated,
         # never C-quoted (`"dir-\303\274/.env"` would defeat the basename deny match).
         names = _run_retry_lock(
-            box, prefix + f"git -c core.quotePath=false diff -z --name-only {BASELINE_TAG} -- ."
+            box,
+            prefix + f"git -c core.quotePath=false diff -z --name-only {BASELINE_TAG} -- .",
+            exec_timeout,
         )
         if not names.ok:
             return PullResult(error=_failure(names), repo_missing=names.exit_code == 97)
@@ -326,7 +334,9 @@ def pull(
         excludes = f"':(exclude){AGENT_CONFIG_FILE}'" + "".join(
             f" {shlex.quote(f':!{p}')}" for p in skipped
         )
-        res = _run_retry_lock(box, prefix + f"git diff --binary {BASELINE_TAG} -- . {excludes}")
+        res = _run_retry_lock(
+            box, prefix + f"git diff --binary {BASELINE_TAG} -- . {excludes}", exec_timeout
+        )
     except ProviderError as exc:
         return PullResult(
             error=f"{exc.method} {exc.path} -> {exc.status} {exc.code}: {exc.message}"

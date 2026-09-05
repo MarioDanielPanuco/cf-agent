@@ -31,6 +31,14 @@ class StateError(Exception):
     pass
 
 
+class LockTimeout(StateError):
+    """`locked(key, timeout=…)` could not take the lock inside its deadline.
+
+    Callers that must stay responsive (the MCP handlers) use it to answer "busy" instead of
+    blocking for the whole of another process's teardown, which legitimately runs minutes.
+    """
+
+
 class Status(StrEnum):
     STARTING = "starting"
     PROVISIONING = "provisioning"
@@ -150,16 +158,26 @@ class StateStore:
 
     # -- locking -------------------------------------------------------------------------
 
+    LOCK_POLL_S = 0.05
+
     @contextlib.contextmanager
-    def locked(self, key: str) -> Iterator[None]:
-        """Hold LOCK_EX on boxes/<key>.lock. Re-entrant within one StateStore instance."""
+    def locked(self, key: str, timeout: float | None = None) -> Iterator[None]:
+        """Hold LOCK_EX on boxes/<key>.lock. Re-entrant within one StateStore instance.
+
+        `timeout=None` blocks (the CLI and pane paths own the teardown they wait for). A
+        number bounds the wait: LOCK_EX|LOCK_NB is retried until the deadline and
+        `LockTimeout` is raised rather than blocking indefinitely.
+        """
         if key in self._held:
             yield
             return
         self._ensure_dirs()
         fd = os.open(self.lock_path(key), os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if timeout is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                self._flock_deadline(fd, key, timeout)
             self._held[key] = fd
             try:
                 yield
@@ -168,6 +186,19 @@ class StateStore:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+    def _flock_deadline(self, fd: int, key: str, timeout: float) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise LockTimeout(
+                        f"another cf-agent process holds the lock for {key} (waited {timeout:g}s)"
+                    ) from None
+                time.sleep(self.LOCK_POLL_S)
 
     # -- records -------------------------------------------------------------------------
 

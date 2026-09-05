@@ -24,6 +24,7 @@ MODEL_PREFIX = "openrouter/"  # OpenCode model ids are <provider>/<model id>
 DELIVER_MODES = ("pr", "apply")
 DEFAULT_DELIVER = "pr"
 CONFIG_NAME = "config.toml"
+MCP_ROOTS_KEY = "mcp_roots"
 
 SECRETS = ("bridge_key", "openrouter_key")
 REQUIRED = ("bridge_url", "bridge_key", "openrouter_key")
@@ -59,6 +60,11 @@ class Config:
     openrouter_key: str
     model: str = DEFAULT_MODEL
     deliver: str = DEFAULT_DELIVER  # "pr" | "apply"
+    # Directories the MCP server may launch/destroy sandboxes for (`mcp_roots` in the file,
+    # or env CF_AGENT_MCP_ROOTS). Empty means the MCP server refuses every worktree: an
+    # assistant reading untrusted repo content must not be able to mirror an arbitrary
+    # directory (`~`, `~/.password-store`) into a third-party sandbox.
+    mcp_roots: tuple[str, ...] = ()
     path: Path | None = None
     _sources: dict[str, Source] = field(default_factory=dict)
 
@@ -73,6 +79,7 @@ class Config:
             "openrouter_key": REDACTED,
             "model": self.model,
             "deliver": self.deliver,
+            "mcp_roots": list(self.mcp_roots),
             "path": None if self.path is None else str(self.path),
             "sources": self.sources(),
         }
@@ -121,6 +128,10 @@ def _read_file(path: Path) -> dict[str, Any]:
     for name in ENV_NAMES:
         if name in data and not isinstance(data[name], str):
             raise ConfigError(f"{path}: {name} must be a string")
+    if MCP_ROOTS_KEY in data:
+        roots = data[MCP_ROOTS_KEY]
+        if not isinstance(roots, list) or not all(isinstance(r, str) for r in roots):
+            raise ConfigError(f"{path}: {MCP_ROOTS_KEY} must be a list of strings")
     return data
 
 
@@ -167,6 +178,7 @@ def load(config_dir_: str | Path | None = None, *, env: dict[str, str] | None = 
         openrouter_key=values["openrouter_key"],
         model=model,
         deliver=deliver,
+        mcp_roots=tuple(data.get(MCP_ROOTS_KEY) or ()),
         path=path,
         _sources={k: sources[k] for k in SECRETS},
     )

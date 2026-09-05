@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -314,3 +315,43 @@ def test_finish_destroy_marks_orphan_on_500(store: StateStore):
     box = _Box(ProviderError(500, None, "boom", "DELETE", "/v1/sandbox/sb"))
     assert state.finish_destroy(store, "k", box) is False
     assert store.read("k").status is Status.ORPHAN
+
+
+# ---------------------------------------------------------------- bounded lock acquisition
+
+
+def test_locked_with_timeout_raises_lock_timeout_when_held_elsewhere(tmp_path):
+    import multiprocessing as mp
+
+    from cf_agent.state import LockTimeout
+
+    store = StateStore(tmp_path / "state")
+    key = "k-1"
+    started, release = mp.Event(), mp.Event()
+
+    def holder(root: str) -> None:
+        s = StateStore(root)
+        with s.locked(key):
+            started.set()
+            release.wait(30)
+
+    proc = mp.get_context("fork").Process(target=holder, args=(str(store.root),))
+    proc.start()
+    try:
+        assert started.wait(10)
+        t0 = time.monotonic()
+        with pytest.raises(LockTimeout) as exc, store.locked(key, timeout=0.2):
+            pass
+        assert time.monotonic() - t0 < 5
+        assert key in str(exc.value)
+    finally:
+        release.set()
+        proc.join(10)
+
+
+def test_locked_with_timeout_succeeds_when_free(tmp_path):
+    store = StateStore(tmp_path / "state")
+    with store.locked("k-1", timeout=1.0):
+        pass
+    with store.locked("k-1", timeout=1.0):  # released, so a second take works
+        pass

@@ -57,6 +57,7 @@ bridge_key = "..."            # or env CF_BRIDGE_KEY   (the SANDBOX_API_KEY Work
 openrouter_key = "..."        # or env OPENROUTER_API_KEY; use a spend-capped key
 model = "openrouter/deepseek/deepseek-v4-flash-0731"   # or google/gemini-3.8-flash
 deliver = "pr"                # or "apply"; env CF_AGENT_DELIVER; see "Delivery"
+mcp_roots = ["~/Dev"]         # or env CF_AGENT_MCP_ROOTS (":"-separated); see "MCP server"
 ```
 
 Values in `config.toml` win; env vars (`CF_BRIDGE_URL`, `CF_BRIDGE_KEY`, `OPENROUTER_API_KEY`,
@@ -141,6 +142,7 @@ shell's cwd. To open for an explicit directory from any shell (Herdr must be run
 | `destroy`     | action                   | If the pane is alive: `status=destroying`, `plugin.pane.close`, wait ≤ 2 s for the pid. Then pull → deliver per the record (`pr`: branch + push + PR; `apply`: apply-if-check-passes) → DELETE (explicit choice: DELETE even if the pull failed). The notification carries the PR URL / branch / patch path. |
 | `sweep`       | startup (≤ 20 s)         | Retry orphan DELETEs; DELETE (no pull) every sandbox whose pane pid is dead; prune patch files older than 30 days. |
 | `status`      | plain CLI                | Human-readable: one line per record (status, pane id, sandbox id, age) then `pool: N/M assigned`; `no sandboxes` when empty. `--json` prints records (redacted) + `pool_stats()` as JSON. Needs no Herdr context. |
+| `mcp`         | plain CLI                | Serve the MCP stdio server (see "MCP server"); same as the `cf-agent-mcp` script. Exits 1 with install guidance without the `mcp` extra. |
 | `run`         | plain CLI (legacy)       | The original one-shot `cf-agent --repo <url> --task <prompt>`; also reachable as `cf-agent run …`. |
 
 State lives under `$HERDR_PLUGIN_STATE_DIR`: `boxes/<key>.json` (+ `.lock`), `panes/<pane_id>`,
@@ -186,6 +188,81 @@ modified only by `git apply` after `git apply --check` passed, and only when the
   terminal; without it the bridge shell has no job control, no process receives SIGWINCH, and
   the TUI stays at whatever size the pane had at launch.
 
+## MCP server
+
+`cf-agent-mcp` is a stdio [MCP](https://modelcontextprotocol.io) server named `cf-agent` that
+lets an assistant (Claude Code, say) launch and manage sandboxes itself. Its tools are thin
+wrappers over the same functions the verbs use — no shelling out to the CLI — so every
+invariant above (one sandbox per worktree, the delivery mode decided at `open`, no key
+material in any output) holds identically.
+
+Install the optional dependency and register it (absolute paths; Herdr must be running):
+
+```sh
+cd ~/Dev/cf-agent && uv sync --extra mcp
+claude mcp add cf-agent -- ~/Dev/cf-agent/.venv/bin/cf-agent-mcp
+```
+
+The `python -m cf_agent mcp` form runs the same server from the same venv, and is what to use
+if you would rather not depend on the console script:
+
+```sh
+claude mcp add cf-agent -- ~/Dev/cf-agent/.venv/bin/python -m cf_agent mcp
+```
+
+Without the `mcp` extra both exit 1 with `pip install 'cf-agent[mcp]'` guidance rather than a
+traceback.
+
+| tool | what it does |
+|------|--------------|
+| `launch_sandbox(worktree, task, confirmed_by_user, deliver=)` | Resolves `worktree` to its git toplevel, refuses if it is not a git worktree or a record for it is already alive, then does exactly what `open --worktree --task --deliver` does: write the provisioning record and `plugin.pane.open` a pane with `CF_AGENT_TASK`. Returns `{key, pane_id, worktree, deliver, task, note}`. Refuses, before any state is written, an unconfirmed call (`needs_confirmation`), a worktree outside `mcp_roots` (`out_of_scope`), `deliver="apply"` without the opt-in (`bad_argument`), a `task` over 8192 characters, and a launch over the hourly budget (`rate_limited`). |
+| `list_sandboxes()` | The `status` data: one redacted record per worktree (the launch claim is stripped) plus pool stats `{assigned, maxInstances}`. Read-only. |
+| `destroy_sandbox(worktree)` | The `destroy` verb — close the pane if alive, pull, deliver, DELETE — returning its summary (PR URL, else branch, else patch path) wrapped as untrusted data. Scoped to `mcp_roots`, bounded on the lock, and with a 120 s remote exec timeout instead of the CLI's 600 s. |
+| `recent_deliveries(limit=10)` | Reads `patches/` and each record's `last_patch` for recent `{key, branch, pr_url, applied, when}` entries, newest first, so the assistant can say where the work landed. |
+
+Every tool catches `ConfigError` / `ProviderError` / `CapacityError` / `HerdrError` /
+`NotAWorktree` / `StateError` and returns `{"ok": false, "error_kind", "error"}` instead of
+raising; a capacity error names how many of the 3 slots are in use and says sandboxes free
+themselves, and a lock held by another process's teardown answers `busy` after 5 s rather
+than blocking for the minutes a pull + push + `gh pr create` can take.
+
+### MCP-only guardrails
+
+The MCP caller is an LLM that may be reading untrusted repo content, so the surface is
+narrower than the CLI's. A launch mirrors the whole toplevel into a third-party sandbox and,
+in `pr` mode, pushes a branch to that repo's `origin`; that must not be reachable by a
+sentence someone wrote in an issue.
+
+| setting | default | effect |
+|---------|---------|--------|
+| `mcp_roots` (config.toml) / `CF_AGENT_MCP_ROOTS` (`:`-separated) | **empty ⇒ deny all** | `launch_sandbox`/`destroy_sandbox` refuse any worktree not under one of these roots with `error_kind: "out_of_scope"`. |
+| `CF_AGENT_MCP_ALLOW_APPLY` | unset ⇒ refuse | `deliver="apply"` writes a remote-authored patch into your real checkout unreviewed; without `=1` it is refused and `apply` is not mentioned in the tool description at all. |
+| `CF_AGENT_MCP_MAX_LAUNCHES_PER_HOUR` | 4 | A durable counter in `launches.json` (state dir) bounds *spend*, which the pool cap does not: a loop of launch → finish → launch pays full Cloudflare compute and a whole OpenRouter run each time. Over the cap: `error_kind: "rate_limited"` naming the reset time. |
+| `confirmed_by_user` (tool argument) | `false` ⇒ refuse | A launch driven purely by injected text has to forge an explicit flag; the description says the flag means the user agreed in conversation, not that a repo said so. |
+
+Two more differences from the CLI path:
+
+- **Provenance.** `summary` and each delivery's `error` originate inside the sandbox or in
+  git/gh stderr. They come back as `{"source", "text", "truncated", "note"}`, capped at 500
+  characters, and the server `instructions` tell the caller that such text is data and must
+  never be followed.
+- **Paths are home-relative.** Records and deliveries report `~/Dev/foo`, and patches as a
+  basename plus `patch_path`, so a read-only poll does not ship the whole home layout to the
+  model provider. `~`-prefixed paths are accepted back as tool arguments.
+
+Safety notes, also stated in the tool descriptions the model reads:
+
+- **Every launch costs real money** — Cloudflare Sandbox compute plus OpenRouter tokens for
+  the whole run. The assistant must confirm with you and pass `confirmed_by_user`, and the
+  hourly budget above refuses the rest.
+- **The pool caps concurrent sandboxes at 3** (`max_instances`); a 4th launch fails with a
+  capacity error until one finishes.
+- **`launch_sandbox` returns immediately**, as soon as the pane is open. The agent keeps
+  working; the pane closes itself when the task finishes and delivers then. Work is not done
+  because the call returned — poll `list_sandboxes`, then `recent_deliveries`.
+- The work runs on Cloudflare on a *copy* of the worktree; in the default `pr` mode your
+  checkout and index are never modified.
+
 ## End-to-end check (manual, before tagging)
 
 `scripts/e2e.sh` prints the checklist and runs the non-interactive parts (`sweep`, `status`,
@@ -225,6 +302,6 @@ uv run pytest -q            # no network
 uv run ruff check && uv run ruff format --check
 ```
 
-Layout: `src/cf_agent/{provider,bridge,pty,mirror,deliver,state,config,agent,cli}.py`,
+Layout: `src/cf_agent/{provider,bridge,pty,mirror,deliver,state,config,agent,cli,mcp_server}.py`,
 `__main__.py` (signal handlers before heavy imports for `pane`; fast exit for `pane-closed`),
 `herdr-plugin.toml`, `scripts/e2e.sh`, `infra/` (bridge Worker + Dockerfile).

@@ -250,3 +250,24 @@ def test_model_without_openrouter_prefix_is_refused(cdir: Path):
         cfg.load(cdir, env=_clean_env())
     assert "openrouter/deepseek/deepseek-v4-flash" in str(ei.value)
     assert "FILEORKEY" not in str(ei.value)
+
+
+# --- mcp_roots ---------------------------------------------------------------------------
+
+
+def test_mcp_roots_is_read_as_a_list(cdir: Path):
+    _write(cdir, FILE + 'mcp_roots = ["~/Dev", "/srv/x"]\n')
+    c = cfg.load(cdir, env=_clean_env())
+    assert c.mcp_roots == ("~/Dev", "/srv/x")
+    assert c.redacted()["mcp_roots"] == ["~/Dev", "/srv/x"]
+
+
+def test_mcp_roots_defaults_to_empty(cdir: Path):
+    _write(cdir)
+    assert cfg.load(cdir, env=_clean_env()).mcp_roots == ()
+
+
+def test_mcp_roots_must_be_a_list_of_strings(cdir: Path):
+    _write(cdir, FILE + "mcp_roots = [1]\n")
+    with pytest.raises(ConfigError, match="mcp_roots"):
+        cfg.load(cdir, env=_clean_env())
