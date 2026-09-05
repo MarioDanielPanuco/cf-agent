@@ -1165,6 +1165,13 @@ def fanout_orphan_sink(store: StateStore, worktree: Path) -> Callable[[str, str,
 )
 @click.option("--budget-floor", default=fanout.DEFAULT_BUDGET_FLOOR, show_default=True)
 @click.option("--timeout", default=fanout.DEFAULT_TIMEOUT_S, show_default=True)
+@click.option(
+    "--verify",
+    default=None,
+    help="Shell run in the sandbox after the agent stops; its exit status, not the agent's, "
+    "decides success. A task whose verification fails is never integrated. Per-task "
+    "`verify` in the tasks file wins.",
+)
 @click.option("--branch-prefix", default=fanout.DEFAULT_BRANCH_PREFIX, show_default=True)
 def fanout_cmd(
     worktree: Path,
@@ -1174,6 +1181,7 @@ def fanout_cmd(
     out: Path | None,
     budget_floor: float,
     timeout: int,
+    verify: str | None,
     branch_prefix: str,
 ) -> None:
     """Run a batch of tasks headlessly, then integrate them onto one branch and PR it.
@@ -1228,6 +1236,7 @@ def fanout_cmd(
         model=model or cfg.model,
         concurrency=concurrency,
         timeout_s=timeout,
+        verify=verify,
         budget_floor=budget_floor,
         credit_fn=credit,
         cancel=cancel,

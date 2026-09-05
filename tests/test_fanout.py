@@ -105,6 +105,8 @@ class FakeBox:
             done = self._plan.rc is not None and self._polls >= self._plan.polls_to_rc
             rc = f"{self._plan.rc}\n" if done else ""
             return ExecResult(f"{rc}---\nline one\nline two\n".encode(), exit_code=0)
+        if script.startswith("cd /workspace/repo && ("):  # the verification command
+            return ExecResult(b"2 failed\n", exit_code=self._plan.verify_rc)
         if "--name-only" in script:  # mirror.pull, phase 1
             return ExecResult(b"new.txt\0", exit_code=0)
         if "git diff --binary" in script:  # mirror.pull, phase 2
@@ -167,9 +169,11 @@ class Plan:
         destroy_fail_times: int | None = None,
         capacity_failures: int = 0,
         poll_errors: int = 0,
+        verify_rc: int = 0,
         stderr: bytes = b"nohup: not found",
     ):
         self.rc = rc
+        self.verify_rc = verify_rc
         self.polls_to_rc = polls_to_rc
         self.patch = patch
         self.launch_fails = launch_fails
@@ -1010,3 +1014,60 @@ def test_fanout_cli_installs_a_cooperative_sigint_handler(monkeypatch, tmp_path,
     )
     assert seen["cancel"].is_set()
     assert "interrupted" in res.output
+
+
+# ---------------------------------------------------------------- verification gate
+
+
+def test_verify_failure_marks_the_task_not_ok(repo, tmp_path):
+    """The agent exiting 0 is not success: the verification command decides.
+
+    Measured 2026-09-05: three agents exited 0 with a red suite or an empty diff, and the
+    red ones reached the integration branch because rc was the only gate.
+    """
+    tasks = [Task(id="t1", task="do it", verify="uv run pytest -q")]
+    plans = {"t1": Plan(rc=0, patch=patch_bytes("new.txt", "hello"), verify_rc=1)}
+    results, _, _ = run_one_batch(tasks, plans, repo, tmp_path / "out")
+    [res] = results
+    assert res.status == "failed_verify" and res.ok is False
+    assert res.verify_rc == 1
+    assert res.patch is not None, "the patch is still kept for inspection"
+
+
+def test_verify_success_keeps_the_task_ok(repo, tmp_path):
+    tasks = [Task(id="t1", task="do it", verify="uv run pytest -q")]
+    plans = {"t1": Plan(rc=0, patch=patch_bytes("new.txt", "hello"), verify_rc=0)}
+    results, _, _ = run_one_batch(tasks, plans, repo, tmp_path / "out")
+    assert results[0].status == "ok" and results[0].ok and results[0].verify_rc == 0
+
+
+def test_without_a_verify_command_nothing_is_verified(repo, tmp_path):
+    tasks = [Task(id="t1", task="do it")]
+    plans = {"t1": Plan(rc=0, patch=patch_bytes("new.txt", "hello"), verify_rc=1)}
+    results, _, _ = run_one_batch(tasks, plans, repo, tmp_path / "out")
+    assert results[0].status == "ok" and results[0].verify_rc is None
+
+
+def test_a_failed_verification_is_not_integrated(repo, tmp_path):
+    tasks = [Task(id="good", task="a", verify="x"), Task(id="bad", task="b", verify="x")]
+    plans = {
+        "good": Plan(rc=0, patch=patch_bytes("a.txt", "a"), verify_rc=0),
+        "bad": Plan(rc=0, patch=patch_bytes("b.txt", "b"), verify_rc=1),
+    }
+    results, _, _ = run_one_batch(tasks, plans, repo, tmp_path / "out")
+    assert [r.id for r in results if r.ok] == ["good"]
+
+
+def test_pool_error_is_a_transient_start_not_a_dead_task():
+    """A sandbox id is issued before a container exists, so the start surfaces on the first
+    exec as `pool_error`. Six of thirteen tasks died on it before it was retried."""
+    assert fanout._transient_start(ProviderError(503, "pool_error", "x", "POST", "/e"))
+    assert fanout._transient_start(CapacityError(503, "capacity_exceeded", "x", "POST", "/e"))
+    assert not fanout._transient_start(ProviderError(500, "exec_error", "x", "POST", "/e"))
+
+
+def test_tasks_file_accepts_a_per_task_verify():
+    [t] = fanout.parse_tasks([{"id": "a", "task": "do", "verify": "pytest -q"}])
+    assert t.verify == "pytest -q"
+    with pytest.raises(fanout.FanoutError):
+        fanout.parse_tasks([{"id": "a", "task": "do", "verify": ""}])

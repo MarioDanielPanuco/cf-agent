@@ -75,6 +75,8 @@ POLL_FAIL_MAX = 5  # consecutive failing polls before the task gives up (and sti
 CAPACITY_BUDGET_S = 600.0  # ~10 min of retrying a full pool
 CAPACITY_BASE_S = 5.0
 CAPACITY_MAX_S = 60.0
+VERIFY_TIMEOUT_S = 900  # a full `uv sync --all-extras` + suite on half a vCPU
+VERIFY_TAIL_CHARS = 2000
 DESTROY_BUDGET_S = 300.0  # DELETE also returns 503 at the pool cap: retry before leaking
 DESTROY_TRIES = 6  # bounds the retry by attempts as well as wall clock
 DESTROY_BASE_S = 2.0
@@ -111,6 +113,9 @@ class Task:
     id: str
     task: str
     model: str | None = None
+    # Shell run in the sandbox AFTER the agent stops. Its exit status, not the agent's,
+    # decides success. Falls back to the batch-level --verify.
+    verify: str | None = None
 
     @property
     def summary(self) -> str:
@@ -149,10 +154,13 @@ def parse_tasks(data: Any) -> list[Task]:
         model = item.get("model")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise FanoutError(f"{where} ({tid}): model must be a non-empty string when present")
-        unknown = set(item) - {"id", "task", "model"}
+        verify = item.get("verify")
+        if verify is not None and (not isinstance(verify, str) or not verify.strip()):
+            raise FanoutError(f"{where} ({tid}): verify must be a non-empty string when present")
+        unknown = set(item) - {"id", "task", "model", "verify"}
         if unknown:
             raise FanoutError(f"{where} ({tid}): unknown keys {sorted(unknown)}")
-        out.append(Task(id=tid, task=prompt, model=model))
+        out.append(Task(id=tid, task=prompt, model=model, verify=verify))
     return out
 
 
@@ -224,7 +232,10 @@ def clean(text: str, secrets: Iterable[str] = ()) -> str:
 class TaskResult:
     id: str
     ok: bool = False
-    status: str = "pending"  # ok | failed | timeout | skipped | error
+    status: str = "pending"  # ok | failed | timeout | skipped | error | failed_verify
+    verify_rc: int | None = None
+    # UNTRUSTED, like log_tail: the tail of the verification command's own output.
+    verify_tail: str = ""
     sandbox_id: str | None = None
     model: str | None = None
     rc: int | None = None
@@ -241,6 +252,7 @@ class TaskResult:
     def report(self) -> dict[str, Any]:
         d = asdict(self)
         d["log_tail_untrusted"] = d.pop("log_tail")
+        d["verify_tail_untrusted"] = d.pop("verify_tail")
         return d
 
 
@@ -306,6 +318,16 @@ def parse_poll(stdout: str) -> tuple[int | None, str]:
     return rc, "\n".join(lines[-LOG_TAIL_LINES:])
 
 
+# Bridge error codes that mean "try again", not "this task is doomed". A sandbox id is
+# issued before a container exists, so the container start shows up on the first exec.
+TRANSIENT_START_CODES = frozenset({"capacity_exceeded", "pool_error", "exec_transport_error"})
+
+
+def _transient_start(exc: ProviderError) -> bool:
+    """True for a start failure worth retrying rather than failing the task."""
+    return isinstance(exc, CapacityError) or getattr(exc, "code", None) in TRANSIENT_START_CODES
+
+
 def _create_with_retry(
     provider: Any,
     *,
@@ -314,19 +336,57 @@ def _create_with_retry(
     monotonic: Callable[[], float],
     rng: random.Random,
 ) -> Box:
-    """`provider.create()`, retrying CapacityError with jittered exponential backoff.
+    """`provider.create()` + first use, retrying transient start failures with backoff.
 
     A fan-out runs at the pool cap on purpose, so `capacity_exceeded` is the normal steady
-    state rather than a failure; every other ProviderError propagates immediately.
+    state rather than a failure. `pool_error` ("Failed to start container") is equally
+    transient and was measured to be the *dominant* failure when 13 sandboxes cold-start at
+    once: 6 of 13 died on it because only capacity was retried (2026-09-05 batch). Every
+    other ProviderError still propagates immediately.
     """
     deadline = monotonic() + budget_s
     delay = CAPACITY_BASE_S
     while True:
         try:
             return provider.create()
-        except CapacityError:
+        except ProviderError as exc:
+            if not _transient_start(exc):
+                raise
             now = monotonic()
             if now >= deadline:
+                raise
+            wait = min(delay, CAPACITY_MAX_S, max(0.0, deadline - now))
+            sleep(wait * (0.5 + rng.random()))
+            delay = min(delay * 2, CAPACITY_MAX_S)
+
+
+def _push_with_retry(
+    box: Box,
+    worktree: Path,
+    *,
+    model: str,
+    budget_s: float,
+    sleep: Callable[[float], None],
+    monotonic: Callable[[], float],
+    rng: random.Random,
+) -> None:
+    """`mirror.push`, retrying a transient container-start failure.
+
+    `mirror.push` wraps a ProviderError from its first exec as `SandboxStartError`, which is
+    where `pool_error` actually lands: the sandbox id already exists, the container does not.
+    Retrying the push on the same box is enough, since the start is what failed.
+    """
+    deadline = monotonic() + budget_s
+    delay = CAPACITY_BASE_S
+    while True:
+        try:
+            mirror.push(box, worktree, model=model)
+            return
+        except mirror.SandboxStartError as exc:
+            cause = exc.__cause__
+            now = monotonic()
+            transient = isinstance(cause, ProviderError) and _transient_start(cause)
+            if not transient or now >= deadline:
                 raise
             wait = min(delay, CAPACITY_MAX_S, max(0.0, deadline - now))
             sleep(wait * (0.5 + rng.random()))
@@ -545,6 +605,7 @@ def run_task(
     openrouter_key: str,
     model: str,
     timeout_s: float,
+    verify: str | None = None,
     sleep: Callable[[float], None] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     rng: random.Random | None = None,
@@ -576,7 +637,15 @@ def run_task(
             res.sandbox_id = getattr(box, "id", None)
             if res.sandbox_id and on_sandbox is not None:
                 on_sandbox("created", task.id, res.sandbox_id)
-            mirror.push(box, worktree, model=chosen)
+            _push_with_retry(
+                box,
+                worktree,
+                model=chosen,
+                budget_s=CAPACITY_BUDGET_S,
+                sleep=sleep,
+                monotonic=monotonic,
+                rng=rng,
+            )
             pushed = True
             start = box.run(
                 launch_script(task.task, chosen), env={"OPENROUTER_API_KEY": openrouter_key}
@@ -596,6 +665,9 @@ def run_task(
                     cancel=cancel,
                     secrets=secrets,
                 )
+                check = task.verify or verify
+                if res.status == "ok" and check:
+                    _verify_in_sandbox(box, res, check, timeout_s=VERIFY_TIMEOUT_S, secrets=secrets)
         except (ProviderError, mirror.MirrorError) as exc:
             res.status = "error"
             res.error = clean(f"{type(exc).__name__}: {exc}", secrets)
@@ -625,6 +697,35 @@ def run_task(
         res.seconds = round(monotonic() - t0, 1)
     res.ok = res.status == "ok"
     return res
+
+
+def _verify_in_sandbox(
+    box: Box,
+    res: TaskResult,
+    command: str,
+    *,
+    timeout_s: int,
+    secrets: tuple[str, ...],
+) -> None:
+    """Run `command` in the sandbox and let ITS exit status decide success.
+
+    The agent's own exit status only says the model stopped talking. Measured 2026-09-05:
+    three tasks exited 0 while their suite was red or their diff empty, and the red ones
+    reached the integration branch. Whatever the agent claims, this is the gate.
+    """
+    script = f"cd {REPO_DIR} && ({command})"
+    try:
+        out = box.run(script, timeout=timeout_s)
+    except ProviderError as exc:
+        res.status = "failed_verify"
+        res.error = clean(f"verification could not run: {exc}", secrets)
+        return
+    res.verify_rc = out.exit_code
+    tail = (out.stdout or "") + (out.stderr or "")
+    res.verify_tail = clean(tail[-VERIFY_TAIL_CHARS:], secrets)
+    if not out.ok:
+        res.status = "failed_verify"
+        res.error = clean(f"verification failed (exit {out.exit_code})", secrets)
 
 
 def _pull_into(
@@ -701,6 +802,7 @@ def run_fanout(
     model: str,
     concurrency: int = DEFAULT_CONCURRENCY,
     timeout_s: float = DEFAULT_TIMEOUT_S,
+    verify: str | None = None,
     budget_floor: float = DEFAULT_BUDGET_FLOOR,
     credit_fn: Callable[[], dict[str, Any]] | None = None,
     sleep: Callable[[float], None] | None = None,
@@ -740,6 +842,7 @@ def run_fanout(
             openrouter_key=openrouter_key,
             model=model,
             timeout_s=timeout_s,
+            verify=verify,
             sleep=sleep,
             monotonic=monotonic,
             cancel=cancel,
