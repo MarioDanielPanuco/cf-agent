@@ -56,6 +56,9 @@ class Record:
     last_patch: dict[str, Any] | None = None  # {path, sha256, applied}
     last_error: str | None = None
     next_retry_at: float | None = None
+    # "pr" | "apply"; written by `open`. Records that predate the field were opened under
+    # apply semantics, hence the default.
+    deliver: str = "apply"
 
     FIELDS = (
         "worktree",
@@ -70,6 +73,7 @@ class Record:
         "last_patch",
         "last_error",
         "next_retry_at",
+        "deliver",
     )
 
     def __post_init__(self) -> None:

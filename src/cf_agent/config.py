@@ -1,7 +1,8 @@
 """`$HERDR_PLUGIN_CONFIG_DIR/config.toml` first, env vars as fallback.
 
 Secrets: `bridge_key` (env `CF_BRIDGE_KEY`) and `openrouter_key` (env `OPENROUTER_API_KEY`).
-Non-secrets: `bridge_url` (`CF_BRIDGE_URL`), `model` (`CF_AGENT_MODEL`). File wins over env.
+Non-secrets: `bridge_url` (`CF_BRIDGE_URL`), `model` (`CF_AGENT_MODEL`), `deliver`
+(`CF_AGENT_DELIVER`, `pr` | `apply`, default `pr`). File wins over env.
 The file must not be group/world readable (ssh semantics). `Config.redacted()` is the only
 printable form; `str`/`repr` never contain key values, and neither does any exception raised
 here.
@@ -16,7 +17,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-DEFAULT_MODEL = "openrouter/anthropic/claude-sonnet-4.6"
+DEFAULT_MODEL = (
+    "openrouter/deepseek/deepseek-v4-flash-0731"  # tool-capable, ~10x cheaper than Sonnet
+)
+MODEL_PREFIX = "openrouter/"  # OpenCode model ids are <provider>/<model id>
+DELIVER_MODES = ("pr", "apply")
+DEFAULT_DELIVER = "pr"
 CONFIG_NAME = "config.toml"
 
 SECRETS = ("bridge_key", "openrouter_key")
@@ -26,6 +32,7 @@ ENV_NAMES = {
     "bridge_key": "CF_BRIDGE_KEY",
     "openrouter_key": "OPENROUTER_API_KEY",
     "model": "CF_AGENT_MODEL",
+    "deliver": "CF_AGENT_DELIVER",
 }
 
 Source = Literal["file", "env"]
@@ -51,6 +58,7 @@ class Config:
     bridge_key: str
     openrouter_key: str
     model: str = DEFAULT_MODEL
+    deliver: str = DEFAULT_DELIVER  # "pr" | "apply"
     path: Path | None = None
     _sources: dict[str, Source] = field(default_factory=dict)
 
@@ -64,6 +72,7 @@ class Config:
             "bridge_key": REDACTED,
             "openrouter_key": REDACTED,
             "model": self.model,
+            "deliver": self.deliver,
             "path": None if self.path is None else str(self.path),
             "sources": self.sources(),
         }
@@ -138,12 +147,26 @@ def load(config_dir_: str | Path | None = None, *, env: dict[str, str] | None = 
     for name in REQUIRED:
         if name not in values:
             raise MissingSecret(name, path)
+    model = values.get("model", DEFAULT_MODEL)
+    if not model.startswith(MODEL_PREFIX):
+        # OpenCode resolves models as <provider>/<id>; a bare OpenRouter id silently falls
+        # back to OpenCode's default OpenRouter model, which has no tool use.
+        raise ConfigError(
+            f"model must start with {MODEL_PREFIX!r} (got {model!r}); e.g. {MODEL_PREFIX}{model}"
+        )
+    deliver = values.get("deliver", DEFAULT_DELIVER)
+    if deliver not in DELIVER_MODES:
+        raise ConfigError(
+            f"deliver must be one of {', '.join(DELIVER_MODES)} (got {deliver!r}); "
+            f"set it in {path} or via env {ENV_NAMES['deliver']}"
+        )
 
     return Config(
         bridge_url=values["bridge_url"],
         bridge_key=values["bridge_key"],
         openrouter_key=values["openrouter_key"],
-        model=values.get("model", DEFAULT_MODEL),
+        model=model,
+        deliver=deliver,
         path=path,
         _sources={k: sources[k] for k in SECRETS},
     )

@@ -210,3 +210,43 @@ def test_load_does_not_read_real_process_env_when_env_given(cdir: Path, monkeypa
     c = cfg.load(cdir, env={})
     assert c.bridge_key == "FILEBRIDGEKEY"
     assert os.environ["CF_BRIDGE_KEY"] == "PROCESSENV"
+
+
+def test_deliver_defaults_to_pr_and_is_redacted_output(cdir: Path):
+    (cdir / "config.toml").write_text(
+        'bridge_url = "https://f"\nbridge_key = "K"\nopenrouter_key = "O"\n'
+    )
+    (cdir / "config.toml").chmod(0o600)
+    c = cfg.load(cdir, env=_clean_env())
+    assert c.deliver == "pr" and c.redacted()["deliver"] == "pr"
+
+
+def test_deliver_file_wins_over_env_and_env_fills_in(cdir: Path):
+    (cdir / "config.toml").write_text(
+        'bridge_url = "https://f"\nbridge_key = "K"\nopenrouter_key = "O"\n'
+    )
+    (cdir / "config.toml").chmod(0o600)
+    assert cfg.load(cdir, env=_clean_env(CF_AGENT_DELIVER="apply")).deliver == "apply"
+    (cdir / "config.toml").write_text(
+        'bridge_url = "https://f"\nbridge_key = "K"\nopenrouter_key = "O"\ndeliver = "pr"\n'
+    )
+    assert cfg.load(cdir, env=_clean_env(CF_AGENT_DELIVER="apply")).deliver == "pr"
+
+
+def test_deliver_rejects_unknown_mode(cdir: Path):
+    (cdir / "config.toml").write_text(
+        'bridge_url = "https://f"\nbridge_key = "K"\nopenrouter_key = "O"\ndeliver = "mail"\n'
+    )
+    (cdir / "config.toml").chmod(0o600)
+    with pytest.raises(ConfigError) as ei:
+        cfg.load(cdir, env=_clean_env())
+    assert "deliver must be one of pr, apply" in str(ei.value)
+
+
+def test_model_without_openrouter_prefix_is_refused(cdir: Path):
+    """A bare OpenRouter id makes OpenCode fall back to a tool-less default model."""
+    _write(cdir, FILE.replace('model = "openrouter/x/y"', 'model = "deepseek/deepseek-v4-flash"'))
+    with pytest.raises(ConfigError) as ei:
+        cfg.load(cdir, env=_clean_env())
+    assert "openrouter/deepseek/deepseek-v4-flash" in str(ei.value)
+    assert "FILEORKEY" not in str(ei.value)
