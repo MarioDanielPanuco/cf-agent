@@ -7,7 +7,9 @@ Invariants (spec "Error handling invariants"):
 - a sandbox is DELETEd only after a pull that returned ok, or when the user chose `destroy`,
   or when it has no baseline commit yet (push never completed: nothing of the user's in it);
 - a record is removed only after DELETE returned 2xx/404, else it becomes `orphan`;
-- the worktree is modified only by `git apply` after `git apply --check` passed;
+- the worktree is modified only by `git apply` after `git apply --check` passed, and only
+  when the record says `deliver=apply`; in `pr` mode (the default) the patch is committed on
+  a `cf-agent/<key>-<utc>` branch in a temporary worktree and pushed (see deliver.py);
 - nothing printed, notified, or stored contains key material.
 
 The `pane` verb's SIGHUP/SIGTERM handlers are installed by `cf_agent.__main__` before this
@@ -37,10 +39,11 @@ from typing import Any
 import click
 
 from . import config as _config
+from . import deliver as delivery
 from . import mirror, state
 from .agent import AGENT_LAUNCH, AGENT_RECONNECT, HERDR_AGENT
 from .bridge import BridgeClient, CloudflareBox
-from .config import Config, ConfigError
+from .config import DELIVER_MODES, Config, ConfigError
 from .provider import Box, CapacityError, ProviderError
 from .pty import ExitReason, run_pty
 from .state import Record, StateStore, Status
@@ -320,9 +323,55 @@ def _set(store: StateStore, key: str, **changes: Any) -> Record | None:
     return store.update(key, fn)
 
 
-def pull_into(store: StateStore, key: str, box: Box, worktree: str) -> mirror.PullResult:
-    """`mirror.pull` + record `last_patch` / `pull_failed`. Caller holds the key lock."""
-    res = mirror.pull(box, Path(worktree), patch_dir(store), key=key)
+def _deliver_summary(rec: Record) -> str:
+    """PR/commit title. No task text reaches the plugin, so name the sandbox."""
+    return f"changes from sandbox {rec.sandbox_id or 'unknown'}"
+
+
+def _deliver(
+    store: StateStore, key: str, rec: Record, patch: Path, lp: dict[str, Any], *, model: str
+) -> tuple[bool, str]:
+    """deliver=pr: branch + push + PR from `patch`; fills `lp` (branch, pr_url, applied).
+
+    Returns (delivered, reason). `applied=True` in `last_patch` means delivered.
+    """
+
+    def on_branch(branch: str, commit: str) -> None:
+        # Persist the branch the moment it exists: a kill during the push that follows
+        # (the handler still os._exit()s) must resume as "branch exists", never re-deliver.
+        lp.update(branch=branch, pushed=False)
+        _set(store, key, last_patch=dict(lp))
+
+    dr = delivery.deliver_pr(
+        Path(rec.worktree),
+        patch,
+        key=key,
+        sandbox_id=rec.sandbox_id or "",
+        model=model,
+        summary=_deliver_summary(rec),
+        on_branch=on_branch,
+    )
+    lp.update(applied=dr.ok, branch=dr.branch, pushed=dr.pushed, pr_url=dr.pr_url)
+    if dr.ok:
+        return True, f"PR opened {dr.pr_url}"
+    _set(store, key, last_error=dr.error)
+    if dr.branch and dr.pushed:
+        return False, f"branch {dr.branch} pushed, PR not created: {dr.error}"
+    if dr.branch:
+        return False, f"branch {dr.branch} created locally, not pushed: {dr.error}"
+    return False, f"delivery failed: {dr.error}"
+
+
+def pull_into(
+    store: StateStore, key: str, box: Box, worktree: str, *, model: str = ""
+) -> mirror.PullResult:
+    """`mirror.pull` + deliver (per `record.deliver`) + record `last_patch` / `pull_failed`.
+    Caller holds the key lock."""
+    rec = store.read(key)
+    # No record (unreachable today: every caller holds the lock with a live record) must
+    # never apply into the worktree: the patch is written and kept, nothing else.
+    mode = rec.deliver if rec is not None else "pr"
+    res = mirror.pull(box, Path(worktree), patch_dir(store), key=key, apply=mode == "apply")
     if res.error:
 
         def fail(rec: Record | None) -> Record | None:
@@ -333,21 +382,41 @@ def pull_into(store: StateStore, key: str, box: Box, worktree: str) -> mirror.Pu
             return rec.with_(status=Status.PULL_FAILED, last_error=res.error)
 
         store.update(key, fail)
-    else:
-        _set(store, key, last_patch=_patch_record(res))
+        return res
+    lp = _patch_record(res)
+    if mode == "pr" and res.changed and rec is not None and res.path is not None:
+        # Persist before acting: a kill mid-delivery leaves a resumable `last_patch`
+        # (applied=False, no branch) so the hook re-delivers this patch, never re-diffs.
+        _set(store, key, last_patch=dict(lp))
+        res.applied, res.reason = _deliver(store, key, rec, res.path, lp, model=model)
+    _set(store, key, last_patch=lp)
     return res
 
 
-def resume_apply(store: StateStore, key: str, rec: Record) -> str:
-    """Re-run check/apply from `last_patch.path` (never re-diff). Returns a summary."""
-    lp = rec.last_patch or {}
+def resume_apply(store: StateStore, key: str, rec: Record, *, model: str = "") -> str:
+    """Re-run check/apply (or delivery) from `last_patch.path` (never re-diff). Returns a
+    summary. A pr-mode record whose branch already exists is not re-delivered: the branch
+    is reported instead so a second push/PR is never attempted from the same patch."""
+    lp = dict(rec.last_patch or {})
     if lp.get("applied"):
         if lp.get("path") is None:
             return "no changes (pull already recorded)"
+        if lp.get("pr_url"):
+            return f"already delivered: PR opened {lp['pr_url']}"
         return f"already applied: {lp.get('path')}"
     path = Path(str(lp.get("path", "")))
     if not path.is_file():
         return f"patch file missing: {path}"
+    if rec.deliver == "pr":
+        if lp.get("branch"):
+            how = "pushed" if lp.get("pushed") else "local only"
+            return (
+                f"branch {lp['branch']} already exists ({how}); "
+                f"{rec.last_error or 'PR not created'}; patch kept at {path}"
+            )
+        applied, reason = _deliver(store, key, rec, path, lp, model=model)
+        _set(store, key, last_patch=lp)
+        return f"{reason}: {path}" if applied else f"not delivered ({reason}); patch kept at {path}"
     applied, reason = mirror.apply_patch(Path(rec.worktree), path)
     _set(store, key, last_patch={**lp, "applied": applied})
     return f"{reason}: {path}" if applied else f"not applied ({reason}); patch kept at {path}"
@@ -381,7 +450,15 @@ def retry_orphans(store: StateStore, backend: Backend) -> list[str]:
     return out
 
 
-def teardown(store: StateStore, key: str, backend: Backend, rec: Record, *, explicit: bool) -> str:
+def teardown(
+    store: StateStore,
+    key: str,
+    backend: Backend,
+    rec: Record,
+    *,
+    explicit: bool,
+    model: str = "",
+) -> str:
     """pull → apply-if-check-passes → DELETE, under the key lock.
 
     `explicit=False` (hook, open): a pull error keeps the sandbox (`pull_failed`).
@@ -393,9 +470,9 @@ def teardown(store: StateStore, key: str, backend: Backend, rec: Record, *, expl
         if rec.status is Status.ORPHAN:
             summary = "orphan: pull already done"
         elif rec.last_patch is not None:
-            summary = resume_apply(store, key, rec)
+            summary = resume_apply(store, key, rec, model=model)
         elif rec.sandbox_id:
-            res = pull_into(store, key, backend.box(rec.sandbox_id), rec.worktree)
+            res = pull_into(store, key, backend.box(rec.sandbox_id), rec.worktree, model=model)
             summary = _summary(res)
             if res.error and not explicit and not res.repo_missing:
                 return summary + "; sandbox kept, run destroy"
@@ -443,7 +520,15 @@ PROVISIONING_STALE_S = 60.0
     help="Git worktree to mirror (default: the focused Herdr pane's worktree). "
     "Use from a plain shell: `python -m cf_agent open --worktree .`",
 )
-def open_cmd(worktree_opt: Path | None) -> None:
+@click.option(
+    "--deliver",
+    "deliver_opt",
+    type=click.Choice(DELIVER_MODES),
+    default=None,
+    help="How pulled changes come back: `pr` (branch + push + PR; default) or `apply` "
+    "(git apply to this worktree). Overrides config.toml and CF_AGENT_DELIVER.",
+)
+def open_cmd(worktree_opt: Path | None, deliver_opt: str | None) -> None:
     """Action: open OpenCode in a new sandbox for the current worktree."""
     result: dict[str, Any] = {}
     with action_result(result):
@@ -458,6 +543,8 @@ def open_cmd(worktree_opt: Path | None) -> None:
             raise click.exceptions.Exit(1) from None
         result["worktree"] = str(worktree)
         cfg = _config_or_exit(result)
+        deliver_mode = deliver_opt or cfg.deliver
+        result["deliver"] = deliver_mode
         backend = make_backend(cfg)
         store = store_from_env()
         for line in retry_orphans(store, backend):
@@ -480,7 +567,7 @@ def open_cmd(worktree_opt: Path | None) -> None:
             if rec is not None and rec.sandbox_id:
                 emit(f"stale sandbox {rec.sandbox_id} for this worktree; tearing it down first")
                 # Not `destroy`: a failing pull keeps the sandbox (invariant 1).
-                emit(teardown(store, key, backend, rec, explicit=False))
+                emit(teardown(store, key, backend, rec, explicit=False, model=cfg.model))
                 left = store.read(key)
                 if left is not None:
                     if left.status is Status.PULL_FAILED:
@@ -496,7 +583,12 @@ def open_cmd(worktree_opt: Path | None) -> None:
                     raise click.exceptions.Exit(1)
             store.update(
                 key,
-                lambda _r: Record(worktree=str(worktree), status=Status.PROVISIONING, claim=claim),
+                lambda _r: Record(
+                    worktree=str(worktree),
+                    status=Status.PROVISIONING,
+                    claim=claim,
+                    deliver=deliver_mode,
+                ),
             )
             store.unmap_panes_for(key)
 
@@ -691,7 +783,7 @@ def pane_cmd() -> None:
     KILLED_WRITER = None
     with store.locked(key):
         _set(store, key, status=Status.SELF_EXITING)
-        res = pull_into(store, key, box, worktree)
+        res = pull_into(store, key, box, worktree, model=cfg.model)
         if not res.error:
             cur = store.read(key) or rec
             emit(_summary(res))
@@ -765,11 +857,15 @@ def pane_closed_cmd() -> None:
             return
         if rec.status is Status.SELF_EXITING:
             if rec.last_patch:
-                summary = resume_apply(store, key, rec)
+                summary = resume_apply(store, key, rec, model=cfg.model)
             elif not rec.sandbox_id:
                 summary = "nothing to pull"
             else:
-                summary = _summary(pull_into(store, key, backend.box(rec.sandbox_id), rec.worktree))
+                summary = _summary(
+                    pull_into(
+                        store, key, backend.box(rec.sandbox_id), rec.worktree, model=cfg.model
+                    )
+                )
                 cur = store.read(key) or rec
                 if cur.status is Status.PULL_FAILED:
                     notify("Cloudflare sandbox: pull failed", summary + "; sandbox kept")
@@ -777,7 +873,7 @@ def pane_closed_cmd() -> None:
             cur = store.read(key) or rec
             summary += "; " + delete_or_orphan(store, key, backend, cur)
         elif rec.status in PULL_THEN_DELETE:
-            summary = teardown(store, key, backend, rec, explicit=False)
+            summary = teardown(store, key, backend, rec, explicit=False, model=cfg.model)
         else:
             summary = f"unexpected status {rec.status.value}"
     notify("Cloudflare sandbox: pane closed", f"{rec.worktree}: {summary}")
@@ -819,7 +915,7 @@ def destroy_cmd() -> None:
                 if not _wait_dead(rec.pane_pid, rec.pane_pid_start, PANE_CLOSE_WAIT_S):
                     emit(f"pane pid {rec.pane_pid} still alive after {PANE_CLOSE_WAIT_S}s")
                 rec = store.read(key) or rec
-            summary = teardown(store, key, backend, rec, explicit=True)
+            summary = teardown(store, key, backend, rec, explicit=True, model=cfg.model)
         result["summary"] = summary
         notify("Cloudflare sandbox: destroyed", f"{worktree}: {summary}")
 
@@ -963,7 +1059,7 @@ def build_script(repo: str, task: str, model: str, setup: str | None, ref: str |
 @cli.command("run")
 @click.option("--repo", required=True, help="Git URL to clone (public, or embed a token).")
 @click.option("--task", required=True, help="Prompt for the agent.")
-@click.option("--model", default="openrouter/anthropic/claude-sonnet-4.6", show_default=True)
+@click.option("--model", default=_config.DEFAULT_MODEL, show_default=True)
 @click.option("--setup", default=None, help="Shell run inside the repo before the agent.")
 @click.option("--ref", default=None, help="Branch/tag/commit to check out.")
 @click.option("--out", type=click.Path(path_type=Path), default=None, help="Write diff here.")

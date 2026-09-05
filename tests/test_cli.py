@@ -1770,3 +1770,285 @@ def test_open_worktree_option_overrides_herdr_context(env, tmp_path, monkeypatch
     assert opens[0]["cwd"] == str(repo)
     assert "target_pane_id" not in opens[0]
     assert store_of(env).read(state.key_for(repo)) is not None
+
+
+# ---------------------------------------------------------------- delivery (branch + PR)
+
+
+def _real_config_env(monkeypatch, tmp_path: Path, **extra: str) -> None:
+    """Use the real loader with env-only secrets so CF_AGENT_DELIVER / config.toml are honoured."""
+    cdir = tmp_path / "cfg"
+    monkeypatch.setenv("HERDR_PLUGIN_CONFIG_DIR", str(cdir))
+    monkeypatch.setenv("CF_BRIDGE_URL", "https://b")
+    monkeypatch.setenv("CF_BRIDGE_KEY", "K1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "K2")
+    monkeypatch.delenv("CF_AGENT_DELIVER", raising=False)
+    for k, v in extra.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(cli, "load_config", cli._config.load)
+
+
+def test_open_records_deliver_default_pr(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    _real_config_env(monkeypatch, tmp_path)
+    res = invoke(["open"], ctx_env(repo))
+    assert res.exit_code == 0, res.output
+    assert result_line(res.output)["deliver"] == "pr"
+    assert store_of(env).read(state.key_for(repo)).deliver == "pr"
+
+
+def test_open_records_deliver_from_env(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    _real_config_env(monkeypatch, tmp_path, CF_AGENT_DELIVER="apply")
+    res = invoke(["open"], ctx_env(repo))
+    assert res.exit_code == 0, res.output
+    assert store_of(env).read(state.key_for(repo)).deliver == "apply"
+
+
+def test_open_records_deliver_from_config_file_over_env(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    _real_config_env(monkeypatch, tmp_path, CF_AGENT_DELIVER="pr")
+    cdir = tmp_path / "cfg"
+    cdir.mkdir(mode=0o700)
+    (cdir / "config.toml").write_text('deliver = "apply"\n')
+    (cdir / "config.toml").chmod(0o600)
+    res = invoke(["open"], ctx_env(repo))
+    assert res.exit_code == 0, res.output
+    assert store_of(env).read(state.key_for(repo)).deliver == "apply"
+
+
+def test_open_deliver_option_overrides_config_and_env(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    _real_config_env(monkeypatch, tmp_path, CF_AGENT_DELIVER="pr")
+    res = invoke(["open", "--deliver", "apply"], ctx_env(repo))
+    assert res.exit_code == 0, res.output
+    assert result_line(res.output)["deliver"] == "apply"
+    assert store_of(env).read(state.key_for(repo)).deliver == "apply"
+    res = invoke(["open", "--deliver", "bogus"], ctx_env(repo))
+    assert res.exit_code == 2
+
+
+def test_open_invalid_deliver_in_env_is_a_config_error(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    _real_config_env(monkeypatch, tmp_path, CF_AGENT_DELIVER="email")
+    res = invoke(["open"], ctx_env(repo))
+    assert res.exit_code == 1
+    assert "deliver must be one of pr, apply" in res.output
+
+
+def _prep_pane_with_deliver(env, repo, monkeypatch, deliver: str) -> str:
+    key, _ = prep_pane(env, repo, monkeypatch, [ExitReason.REMOTE_EXIT])
+    store_of(env).update(key, lambda r: r.with_(deliver=deliver))
+    return key
+
+
+def test_pane_remote_exit_deliver_pr_calls_deliver_pr_and_leaves_worktree(
+    env, tmp_path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    key = _prep_pane_with_deliver(env, repo, monkeypatch, "pr")
+    calls: list[dict] = []
+
+    def fake_deliver_pr(worktree, patch, **kw):
+        calls.append({"worktree": worktree, "patch": patch, **kw})
+        return cli.delivery.DeliverResult(
+            branch="cf-agent/x-1", commit="c", pushed=True, pr_url="https://gh/o/r/pull/1"
+        )
+
+    monkeypatch.setattr(cli.delivery, "deliver_pr", fake_deliver_pr)
+    applied: list = []
+    monkeypatch.setattr(cli.mirror, "apply_patch", lambda *a: applied.append(a))
+    res = invoke(["pane"])
+    assert res.exit_code == 0, res.output
+    assert len(calls) == 1 and applied == []
+    c = calls[0]
+    assert c["worktree"] == repo and c["patch"].is_file() and c["patch"].suffix == ".patch"
+    assert c["key"] == key and c["sandbox_id"] == "box-1" and c["model"] == "openrouter/x/y"
+    assert c["summary"] == "changes from sandbox box-1"
+    assert not (repo / "new.txt").exists()  # worktree never modified in pr mode
+    assert git(repo, "status", "--porcelain") == ""
+    assert "PR opened https://gh/o/r/pull/1" in res.output
+    assert env["backend"].created[0].destroyed == 1
+    assert store_of(env).read(key) is None
+
+
+def test_pane_remote_exit_deliver_apply_applies_and_never_delivers(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    _prep_pane_with_deliver(env, repo, monkeypatch, "apply")
+    monkeypatch.setattr(
+        cli.delivery, "deliver_pr", lambda *a, **k: pytest.fail("deliver_pr called in apply mode")
+    )
+    res = invoke(["pane"])
+    assert res.exit_code == 0, res.output
+    assert (repo / "new.txt").read_text() == "hello\n"
+    assert "applied" in res.output
+
+
+def test_pane_remote_exit_deliver_failure_keeps_patch_reports_branch(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    key = _prep_pane_with_deliver(env, repo, monkeypatch, "pr")
+    monkeypatch.setattr(
+        cli.delivery,
+        "deliver_pr",
+        lambda *a, **k: cli.delivery.DeliverResult(
+            branch="cf-agent/x-2", commit="c", pushed=True, error="gh pr create failed: no auth"
+        ),
+    )
+    orig_create = env["backend"].create
+
+    def create():
+        box = orig_create()
+        box.destroy_exc = ProviderError(503, "capacity_exceeded", "full", "DELETE", "/v1/x")
+        return box
+
+    env["backend"].create = create
+    res = invoke(["pane"])
+    assert res.exit_code == 0, res.output
+    assert "branch cf-agent/x-2 pushed, PR not created: gh pr create failed: no auth" in res.output
+    assert not (repo / "new.txt").exists()
+    rec = store_of(env).read(key)  # DELETE failed -> orphan keeps the record for inspection
+    assert rec.status == Status.ORPHAN
+    assert rec.last_patch["applied"] is False
+    assert rec.last_patch["branch"] == "cf-agent/x-2" and rec.last_patch["pushed"] is True
+    # last_error now names the DELETE failure (finish_destroy overwrote the delivery error,
+    # which the summary line above and last_patch still carry).
+    assert Path(rec.last_patch["path"]).is_file()
+
+
+def test_pane_remote_exit_deliver_nothing_built_reports_patch_path(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    _prep_pane_with_deliver(env, repo, monkeypatch, "pr")
+    monkeypatch.setattr(
+        cli.delivery,
+        "deliver_pr",
+        lambda *a, **k: cli.delivery.DeliverResult(error="no origin remote"),
+    )
+    res = invoke(["pane"])
+    assert res.exit_code == 0, res.output
+    assert "delivery failed: no origin remote" in res.output and "patch kept at" in res.output
+    assert ".patch" in res.output
+
+
+def test_pane_closed_resume_pr_mode_with_branch_does_not_redeliver(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    patch = tmp_path / "p.patch"
+    patch.write_bytes(NEW_FILE_PATCH)
+    key = seed(
+        env,
+        repo,
+        status=Status.SELF_EXITING,
+        sandbox_id="box-5",
+        pane_pid=2**22 - 1,
+        deliver="pr",
+        last_error="gh pr create failed: no auth",
+        last_patch={
+            "path": str(patch),
+            "sha256": "x",
+            "applied": False,
+            "branch": "cf-agent/x-3",
+            "pushed": True,
+        },
+    )
+    monkeypatch.setattr(
+        cli.delivery, "deliver_pr", lambda *a, **k: pytest.fail("must not re-deliver")
+    )
+    res = invoke(["pane-closed"], event_env("pane-9"))
+    assert res.exit_code == 0, res.output
+    assert "branch cf-agent/x-3 already exists (pushed)" in res.output
+    assert not (repo / "new.txt").exists()
+    assert env["backend"].boxes["box-5"].destroyed == 1
+    assert store_of(env).read(key) is None
+
+
+def test_pane_closed_resume_pr_mode_without_branch_delivers(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    patch = tmp_path / "p.patch"
+    patch.write_bytes(NEW_FILE_PATCH)
+    key = seed(
+        env,
+        repo,
+        status=Status.SELF_EXITING,
+        sandbox_id="box-5",
+        pane_pid=2**22 - 1,
+        deliver="pr",
+        last_patch={"path": str(patch), "sha256": "x", "applied": False},
+    )
+    calls: list = []
+
+    def fake(worktree, p, **kw):
+        calls.append(p)
+        return cli.delivery.DeliverResult(branch="b", commit="c", pushed=True, pr_url="https://u")
+
+    monkeypatch.setattr(cli.delivery, "deliver_pr", fake)
+    res = invoke(["pane-closed"], event_env("pane-9"))
+    assert res.exit_code == 0, res.output
+    assert calls == [patch] and "PR opened https://u" in res.output
+    assert not (repo / "new.txt").exists()
+    assert store_of(env).read(key) is None
+
+
+def test_destroy_pr_mode_notifies_pr_url(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    key = seed(
+        env, repo, status=Status.KILLED, sandbox_id="box-5", pane_pid=2**22 - 1, deliver="pr"
+    )
+    monkeypatch.setattr(
+        cli.delivery,
+        "deliver_pr",
+        lambda *a, **k: cli.delivery.DeliverResult(
+            branch="b", commit="c", pushed=True, pr_url="https://u/9"
+        ),
+    )
+    res = invoke(["destroy"], ctx_env(repo))
+    assert res.exit_code == 0, res.output
+    assert "PR opened https://u/9" in result_line(res.output)["summary"]
+    body = next(p["body"] for m, p in env["herdr"].calls if m == "notification.show")
+    assert "https://u/9" in body
+    assert not (repo / "new.txt").exists()
+    assert store_of(env).read(key) is None
+
+
+def test_record_without_deliver_field_defaults_to_apply():
+    rec = state.Record.from_dict({"worktree": "/w", "status": "ready"})
+    assert rec.deliver == "apply"
+    assert state.Record(worktree="/w", status="ready", deliver="pr").to_dict()["deliver"] == "pr"
+
+
+def test_pane_killed_mid_delivery_after_branch_is_not_redelivered(env, tmp_path, monkeypatch):
+    """SIGHUP during `git push` (`_kill_handler` still `os._exit`s): `last_patch` must already
+    carry the branch so the hook reports it instead of creating a second branch/PR."""
+    repo = make_repo(tmp_path)
+    key = _prep_pane_with_deliver(env, repo, monkeypatch, "pr")
+    calls: list = []
+
+    def killed_after_branch(worktree, patch, *, on_branch=None, **kw):
+        calls.append(patch)
+        assert store_of(env).read(key).last_patch["applied"] is False  # persisted before acting
+        on_branch("cf-agent/x-9", "c9")
+        raise SystemExit(0)  # stands in for os._exit in the signal handler
+
+    monkeypatch.setattr(cli.delivery, "deliver_pr", killed_after_branch)
+    res = invoke(["pane"])
+    assert res.exit_code == 0
+    rec = store_of(env).read(key)
+    assert rec.status == Status.SELF_EXITING
+    assert rec.last_patch["branch"] == "cf-agent/x-9" and rec.last_patch["pushed"] is False
+    assert rec.last_patch["applied"] is False and Path(rec.last_patch["path"]).is_file()
+    assert env["backend"].created[0].destroyed == 0
+    store_of(env).update(key, lambda r: r.with_(pane_pid=2**22 - 1))  # the pane died
+    res = invoke(["pane-closed"], event_env("pane-9"))
+    assert res.exit_code == 0, res.output
+    assert len(calls) == 1  # no second deliver_pr
+    assert "branch cf-agent/x-9 already exists (local only)" in res.output
+    assert env["backend"].created[0].destroyed == 1
+    assert store_of(env).read(key) is None
+
+
+def test_pull_into_without_record_never_applies(env, tmp_path):
+    repo = make_repo(tmp_path)
+    store = store_of(env)
+    box = FakeBox(diff=NEW_FILE_PATCH)
+    res = cli.pull_into(store, "ghost-key", box, str(repo))
+    assert res.changed and not res.applied and res.path is not None and res.path.is_file()
+    assert not (repo / "new.txt").exists()
+    assert git(repo, "status", "--porcelain") == ""

@@ -165,6 +165,7 @@ bridge_url = "https://cloudflare-sandbox-bridge.<sub>.workers.dev"
 bridge_key = "..."            # or env CF_BRIDGE_KEY
 openrouter_key = "..."        # or env OPENROUTER_API_KEY; use a spend-capped key
 model = "openrouter/anthropic/claude-sonnet-4.6"
+deliver = "pr"                # or "apply"; env CF_AGENT_DELIVER (see "Delivery")
 ```
 
 File values win; env vars fill in only what the file omits (changed 2026-09-05 after sessions
@@ -298,6 +299,51 @@ reader task, SIGWINCH via `add_signal_handler` → `conn.resize`, initial resize
    in the local ODB.) On failure the worktree is untouched and `PullResult(applied=False,
    reason, path)`. `PullResult.skipped` lists deny-list paths excluded from the diff.
 
+### deliver.py — Delivery
+
+`deliver ∈ {pr, apply}`, default `pr`; resolved by `open` as `--deliver` > `config.toml` >
+`CF_AGENT_DELIVER` > default and written into the record (`Record.deliver`), so pane,
+`pane-closed` and `destroy` read one value. Records that predate the field load as `apply`.
+
+`apply`: `mirror.pull` applies the patch as described above.
+
+`pr`: `mirror.pull(apply=False)` only writes the patch file; `deliver_pr(worktree, patch, *,
+key, sandbox_id, model, summary) -> DeliverResult(branch, commit, pushed, pr_url, error)`:
+(a) resolve `HEAD` and `git remote get-url origin` (no remote → `error="no origin remote"`,
+nothing created); `git worktree prune` (metadata a killed run left behind); (b) build the
+*baseline*: the sandbox baseline is the working tree (mirror.py step 1), not HEAD, so in a
+throwaway index (`GIT_INDEX_FILE`) `read-tree HEAD`, `add` the paths `mirror._enumerate`
+ships (minus `.venv/ node_modules/ __pycache__/ .cf-agent/` components, which the sandbox's
+info/exclude drops), `write-tree`; if the tree differs from HEAD's, `commit-tree` it with
+HEAD as parent, subject `cf-agent: local uncommitted changes (baseline)` — the PR then shows
+the local uncommitted state as its first commit; deny-listed, gitlink and locally deleted
+tracked paths stay at HEAD. `git worktree add --detach -- <tmp> <baseline>`; (c) `git apply
+--check` / `git apply` there with the same `--3way` fallback as `mirror._apply`; on failure
+remove the temp worktree, return `error`, keep the patch; (d) `git add -A`, commit
+(`-c commit.gpgsign=false`) with the repo's author/committer config, subject `cf-agent:
+<summary>`, body naming sandbox id, model and the patch *basename* (never the local path);
+(e) `git branch -- cf-agent/<key>-<UTC yyyymmddTHHMMSSZ> <commit>`, `git worktree remove
+--force`, call `on_branch(branch, commit)` (the caller persists `last_patch.branch` so a
+kill mid-push never yields a second branch), `git push -u origin -- <branch>`; (f) `gh pr
+create --head <branch> --base <gh repo view defaultBranchRef (a literal `null` counts as
+absent) | origin/HEAD | main>`, URL = last stdout line matching `^https://\S+/pull/\d+$`.
+A push or `gh` failure returns `branch` (+ `pushed`) and `error` (stderr tail, with
+`://user:token@` redacted) so the branch is not lost. Every git/gh subprocess runs with
+`stdin=DEVNULL`, `GIT_TERMINAL_PROMPT=0`, `GH_PROMPT_DISABLED=1`, `core.hooksPath` pointed at
+a nonexistent directory (no repo hooks run), and a timeout (15 s local, 60 s push/gh; a
+timeout is reported as `push failed: timed out after 60 s`) — delivery also runs inside
+the `pane-closed` hook under the worktree lock, where a prompt would block forever.
+`summary` is `changes from sandbox <id>` (no task text reaches the plugin). subprocess argv
+lists only, `--` before positionals, `run_gh` is the test seam.
+
+Record semantics in `pr` mode: `last_patch.applied=True` means *delivered* (PR opened);
+on failure `applied=False`, `last_patch.branch`/`pushed` as far as it got, `last_error`.
+`pull_into` writes `last_patch {path, sha256, applied: false}` *before* calling
+`deliver_pr`, and `branch` through `on_branch` as soon as it exists, so a kill at any point
+of delivery resumes from the same patch (never re-diffs, never re-pushes).
+A resume from `last_patch` re-delivers only when no branch exists yet. Summaries, banners
+and notifications print the PR URL, else the branch name, else the patch path.
+
 ### state.py
 
 One JSON per worktree at `$HERDR_PLUGIN_STATE_DIR/boxes/<key>.json`, key =
@@ -308,7 +354,7 @@ path. `panes/<pane_id>` → key file for the hook.
 
 Fields: `worktree, sandbox_id, session_id, pane_id, claim, pane_pid, pane_pid_start
 (/proc/<pid>/stat field 22, to defeat pid reuse), status, created_at, last_patch {path,
-sha256, applied}, last_error, next_retry_at`.
+sha256, applied[, branch, pushed, pr_url]}, last_error, next_retry_at, deliver`.
 
 `status ∈ {starting, provisioning, ready, self_exiting, killed, pull_failed, destroying,
 orphan}`. Ownership: `open` writes `claim, pane_id, status=provisioning`; the pane writes
@@ -414,8 +460,9 @@ title/body ("bridge rejected key from <source name>").
   (`pull_failed`, "run destroy") when its pull fails.
 - A record is removed only after DELETE returned 2xx or 404; otherwise it becomes `orphan`
   and is retried at the start of every verb. A sandbox id is never dropped without a record.
-- The worktree is modified only by `git apply` after `git apply --check` passed; patch
-  files are always kept.
+- The worktree is modified only by `git apply` after `git apply --check` passed, and only
+  when the record says `deliver=apply`; in `pr` mode the worktree is never modified (the
+  patch is committed in a temporary worktree). Patch files are always kept.
 - No exception, notification, log line, or state file contains key material.
 
 ## Testing

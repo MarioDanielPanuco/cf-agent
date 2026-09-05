@@ -3,7 +3,8 @@
 A [Herdr](https://herdr.dev) plugin (Python) that opens [OpenCode](https://opencode.ai)
 (via OpenRouter) inside a disposable [Cloudflare Sandbox](https://developers.cloudflare.com/sandbox/)
 as a Herdr pane. Your current git worktree is mirrored into the sandbox; when the session ends
-the changes come back as a patch and are `git apply`'d to the worktree. Nothing runs locally
+the changes come back as a patch and, by default, land on a `cf-agent/<key>-<utc>` branch
+that is pushed to `origin` with a PR opened via `gh` (see "Delivery"). Nothing runs locally
 except the plugin process.
 
 ```
@@ -54,16 +55,44 @@ $EDITOR "$d/config.toml"; chmod 600 "$d/config.toml"
 bridge_url = "https://cloudflare-sandbox-bridge.<sub>.workers.dev"
 bridge_key = "..."            # or env CF_BRIDGE_KEY   (the SANDBOX_API_KEY Worker secret)
 openrouter_key = "..."        # or env OPENROUTER_API_KEY; use a spend-capped key
-model = "openrouter/anthropic/claude-sonnet-4.6"
+model = "openrouter/deepseek/deepseek-v4-flash-0731"   # or google/gemini-3.8-flash
+deliver = "pr"                # or "apply"; env CF_AGENT_DELIVER; see "Delivery"
 ```
 
 Values in `config.toml` win; env vars (`CF_BRIDGE_URL`, `CF_BRIDGE_KEY`, `OPENROUTER_API_KEY`,
-`CF_AGENT_MODEL`) fill in only what the file omits. The file is where your spend-capped
+`CF_AGENT_MODEL`, `CF_AGENT_DELIVER`) fill in only what the file omits. The file is where your spend-capped
 OpenRouter key belongs, and a stray `OPENROUTER_API_KEY` in the shell that started Herdr
 must not silently replace it. A `config.toml` that is group- or world-readable is refused with
 `config.toml is group/world readable; chmod 600 <path>`. Every action's first stdout line is
 `CF_AGENT_RESULT: {json}` naming which source (`file` or `env`) each secret came from; no
 output, notification, state file, or exception ever contains a key value.
+
+## Delivery
+
+How pulled changes come back is decided once, by `open`, and stored in the worktree's state
+record so that the pane, the `pane.closed` hook and `destroy` all agree:
+
+| mode            | what happens with a non-empty patch |
+|-----------------|-------------------------------------|
+| `pr` (default)  | `deliver_pr`: the patch is applied in a temporary detached `git worktree` of your `HEAD`, committed there (author/committer from your git config, message `cf-agent: changes from sandbox <id>` + sandbox id and model in the body), the commit is named `cf-agent/<key>-<utc>`, the temporary worktree is removed, the branch is `git push -u origin`'d and `gh pr create` opens a PR against the repo's default branch (`gh repo view`, else `origin/HEAD`, else `main`). **Your checkout and index are never modified.** |
+| `apply`         | The previous behaviour: `git apply --check` then `git apply` (3-way fallback) into the worktree you opened from. |
+
+Precedence: `open --deliver pr|apply` > `deliver` in `config.toml` > `CF_AGENT_DELIVER` > `pr`.
+`pr` needs an `origin` remote you can push to and, for the PR itself, an authenticated
+[`gh`](https://cli.github.com); `apply` needs neither.
+
+On failure in `pr` mode nothing is retried silently and the patch file is always kept:
+
+- no `origin` remote, or the patch does not apply to `HEAD`: no branch is created, the summary
+  and notification say why and give the patch path (`git apply --3way <patch>` by hand);
+- push rejected: the branch exists locally, the summary names it;
+- `gh` missing / not logged in / PR creation failed: the branch is pushed, the summary names it
+  so you can open the PR yourself.
+
+The record's `last_patch` then carries `applied: false` (in `pr` mode `applied` means
+*delivered*), the branch name when one exists, and `last_error`; a later teardown path that
+resumes from `last_patch` re-delivers only when no branch was created, so one patch never
+produces two branches.
 
 ## Keybinding (your `~/.config/herdr/config.toml`, not the manifest)
 
@@ -106,10 +135,10 @@ shell's cwd. To open for an explicit directory from any shell (Herdr must be run
 
 | verb          | who runs it              | what it does |
 |---------------|--------------------------|--------------|
-| `open`        | action                   | Resolve the worktree (workspace cwd's `git rev-parse --show-toplevel`; the focused pane's toplevel only if it lies outside it), refuse if a record for it is alive / provisioning / ready / self-exiting / destroying, retry orphan DELETEs, write `status=provisioning` + a launch claim, then `plugin.pane.open` a split to the right with `HERDR_AGENT=opencode`, `CF_AGENT_WORKTREE`, `CF_AGENT_LAUNCH`. |
-| `pane`        | pane entrypoint          | Installs SIGHUP/SIGTERM handlers before importing anything heavy, checks the claim (exit 3 on mismatch), creates the sandbox (exit 2 + pool stats when the pool is full), mirrors the worktree (tar → `/workspace/repo`, baseline commit + tag), opens the PTY with the OpenRouter key in the session env, types `clear && opencode`. On remote exit: pull → `git apply --check` → apply → DELETE. On pane close (stdin EOF): writes `status=killed` and exits at once; the hook finishes. On a lost link: `Enter` reconnects (`opencode -c`), `q` pulls and destroys. |
-| `pane-closed` | `pane.closed` event      | Exits within ~30 ms when the closed pane is not ours. Otherwise, under the worktree lock: pull (patch always written; applied only if `--check` passes) then DELETE; a `self_exiting` record with a live pid is left alone, with a dead pid it resumes from `last_patch` without re-diffing. |
-| `destroy`     | action                   | If the pane is alive: `status=destroying`, `plugin.pane.close`, wait ≤ 2 s for the pid. Then pull → apply-if-check-passes → DELETE (explicit choice: DELETE even if the pull failed). |
+| `open`        | action                   | Resolve the worktree (workspace cwd's `git rev-parse --show-toplevel`; the focused pane's toplevel only if it lies outside it), refuse if a record for it is alive / provisioning / ready / self-exiting / destroying, retry orphan DELETEs, write `status=provisioning` + a launch claim + the delivery mode (`--deliver`, config, env, default `pr`), then `plugin.pane.open` a split to the right with `HERDR_AGENT=opencode`, `CF_AGENT_WORKTREE`, `CF_AGENT_LAUNCH`. |
+| `pane`        | pane entrypoint          | Installs SIGHUP/SIGTERM handlers before importing anything heavy, checks the claim (exit 3 on mismatch), creates the sandbox (exit 2 + pool stats when the pool is full), mirrors the worktree (tar → `/workspace/repo`, baseline commit + tag), opens the PTY with the OpenRouter key in the session env, types `clear && opencode`. On remote exit: pull → deliver per the record (`pr`: branch + push + PR, worktree untouched; `apply`: `git apply --check` → apply) → DELETE; the closing banner prints the PR URL, else the branch name, else the patch path. On pane close (stdin EOF): writes `status=killed` and exits at once; the hook finishes. On a lost link: `Enter` reconnects (`opencode -c`), `q` pulls and destroys. |
+| `pane-closed` | `pane.closed` event      | Exits within ~30 ms when the closed pane is not ours. Otherwise, under the worktree lock: pull (patch always written) → deliver per the record (`pr`: branch + push + PR; `apply`: applied only if `--check` passes) → DELETE; a `self_exiting` record with a live pid is left alone, with a dead pid it resumes from `last_patch` without re-diffing (and without a second branch when one already exists). The notification carries the PR URL / branch / patch path. |
+| `destroy`     | action                   | If the pane is alive: `status=destroying`, `plugin.pane.close`, wait ≤ 2 s for the pid. Then pull → deliver per the record (`pr`: branch + push + PR; `apply`: apply-if-check-passes) → DELETE (explicit choice: DELETE even if the pull failed). The notification carries the PR URL / branch / patch path. |
 | `sweep`       | startup (≤ 20 s)         | Retry orphan DELETEs; DELETE (no pull) every sandbox whose pane pid is dead; prune patch files older than 30 days. |
 | `status`      | plain CLI                | Human-readable: one line per record (status, pane id, sandbox id, age) then `pool: N/M assigned`; `no sandboxes` when empty. `--json` prints records (redacted) + `pool_stats()` as JSON. Needs no Herdr context. |
 | `run`         | plain CLI (legacy)       | The original one-shot `cf-agent --repo <url> --task <prompt>`; also reachable as `cf-agent run …`. |
@@ -122,7 +151,8 @@ prunes them after 30 days, so a conflicting patch can be applied by hand:
 Teardown invariants: a sandbox is DELETEd only after a pull that returned ok (changed or not)
 or when you explicitly chose `destroy`; a record is removed only after DELETE returned 2xx/404,
 otherwise it becomes `orphan` and is retried at the start of every verb; the worktree is
-modified only by `git apply` after `git apply --check` passed.
+modified only by `git apply` after `git apply --check` passed, and only when the record says
+`deliver=apply` — in `pr` mode the worktree is never modified.
 
 ## Known limits
 
@@ -195,6 +225,6 @@ uv run pytest -q            # no network
 uv run ruff check && uv run ruff format --check
 ```
 
-Layout: `src/cf_agent/{provider,bridge,pty,mirror,state,config,agent,cli}.py`,
+Layout: `src/cf_agent/{provider,bridge,pty,mirror,deliver,state,config,agent,cli}.py`,
 `__main__.py` (signal handlers before heavy imports for `pane`; fast exit for `pane-closed`),
 `herdr-plugin.toml`, `scripts/e2e.sh`, `infra/` (bridge Worker + Dockerfile).

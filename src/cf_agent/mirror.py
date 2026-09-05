@@ -304,7 +304,10 @@ def pull(
     *,
     deny: tuple[str, ...] = DENY,
     key: str | None = None,
+    apply: bool = True,
 ) -> PullResult:
+    """Diff the sandbox against its baseline into a patch file; apply it unless `apply=False`
+    (deliver=pr: the caller commits it elsewhere and the worktree stays untouched)."""
     top = _toplevel(Path(worktree))
     key = key or worktree_key(top)
     prefix = f"{REPO_MISSING_GUARD}; cd {REPO_DIR} && git add -A -N && "
@@ -333,5 +336,7 @@ def pull(
     if not res.stdout_bytes:
         return PullResult(changed=False, reason="no changes", skipped=skipped)
     path = _write_patch(Path(patch_dir), key, res.stdout_bytes)
+    if not apply:
+        return PullResult(changed=True, reason="not applied", path=path, skipped=skipped)
     applied, reason = _apply(top, path)
     return PullResult(changed=True, applied=applied, reason=reason, path=path, skipped=skipped)
