@@ -3,6 +3,10 @@
 Ideas that are out of MVP scope but worth keeping. Each entry says what it is, why, and
 what it would take. Nothing here is committed to.
 
+**See `framework.md` for the generalisation**: the four axes (provider, agent, frontend,
+delivery), Python protocol sketches for each, and the measurements from this build that
+justify them. The entries below are the backlog; that document is the shape they fit into.
+
 ## Cloudflare Browser Rendering for in-sandbox web testing
 
 Idea (2026-09-05): when a sandbox agent is doing web work, let it drive a headless browser
