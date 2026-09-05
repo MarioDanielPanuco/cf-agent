@@ -70,6 +70,8 @@ class Record:
     # The task given at `open --task`, if any: the pane then runs OpenCode headless and
     # closes itself when the task finishes. Also becomes the branch/PR summary.
     task: str | None = None
+    # Model id for this run, when `open --model` overrode the config default.
+    model: str | None = None
 
     FIELDS = (
         "worktree",
@@ -86,6 +88,7 @@ class Record:
         "next_retry_at",
         "deliver",
         "task",
+        "model",
     )
 
     def __post_init__(self) -> None:

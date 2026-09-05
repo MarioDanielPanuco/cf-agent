@@ -569,6 +569,12 @@ PROVISIONING_STALE_S = 60.0
     "(git apply to this worktree). Overrides config.toml and CF_AGENT_DELIVER.",
 )
 @click.option(
+    "--model",
+    "model_opt",
+    default=None,
+    help="OpenRouter model for this run. Overrides config.toml for this sandbox only.",
+)
+@click.option(
     "--task",
     "task_opt",
     default=None,
@@ -576,7 +582,12 @@ PROVISIONING_STALE_S = 60.0
     "pane closes itself when the task finishes, then the changes are delivered and the "
     "sandbox destroyed. The task also becomes the branch/PR title.",
 )
-def open_cmd(worktree_opt: Path | None, deliver_opt: str | None, task_opt: str | None) -> None:
+def open_cmd(
+    worktree_opt: Path | None,
+    deliver_opt: str | None,
+    task_opt: str | None,
+    model_opt: str | None,
+) -> None:
     """Action: open OpenCode in a new sandbox for the current worktree."""
     result: dict[str, Any] = {}
     with action_result(result):
@@ -615,7 +626,9 @@ def open_cmd(worktree_opt: Path | None, deliver_opt: str | None, task_opt: str |
             if rec is not None and rec.sandbox_id:
                 emit(f"stale sandbox {rec.sandbox_id} for this worktree; tearing it down first")
                 # Not `destroy`: a failing pull keeps the sandbox (invariant 1).
-                emit(teardown(store, key, backend, rec, explicit=False, model=cfg.model))
+                emit(
+                    teardown(store, key, backend, rec, explicit=False, model=rec.model or cfg.model)
+                )
                 left = store.read(key)
                 if left is not None:
                     if left.status is Status.PULL_FAILED:
@@ -637,6 +650,7 @@ def open_cmd(worktree_opt: Path | None, deliver_opt: str | None, task_opt: str |
                     claim=claim,
                     deliver=deliver_mode,
                     task=task_opt,
+                    model=model_opt,
                 ),
             )
             store.unmap_panes_for(key)
@@ -739,6 +753,9 @@ def pane_cmd() -> None:
     emit("creating sandbox…")
 
     cfg = _config_or_exit()
+    # `open --model` pins the model for this sandbox only; otherwise the config default.
+    model = rec.model or cfg.model
+    emit(f"model: {model}")
     backend = make_backend(cfg)
     for line in retry_orphans(store, backend):
         emit(f"orphan retry: {line}")
@@ -765,7 +782,7 @@ def pane_cmd() -> None:
     emit(f"sandbox {box.id}; mirroring worktree…")
 
     try:
-        mirror.push(box, Path(worktree), model=cfg.model)
+        mirror.push(box, Path(worktree), model=model)
     except Exception as exc:  # noqa: BLE001 - any push failure must reach the DELETE below
         # No baseline commit yet, nothing of the user's is in the sandbox: DELETE it without
         # a pull (spec invariant 1 carve-out). Catch everything, not just MirrorError: an
@@ -794,7 +811,7 @@ def pane_cmd() -> None:
     # launch line then ends the remote shell, which is REMOTE_EXIT: pull, deliver, destroy.
     # The pane closes itself, so a task-mode sandbox needs no attention at all.
     task = os.environ.get("CF_AGENT_TASK") or ""
-    launch_bytes = (agent_run_launch(task, cfg.model) if task else AGENT_LAUNCH).encode()
+    launch_bytes = (agent_run_launch(task, model) if task else AGENT_LAUNCH).encode()
     if task:
         emit(f"running task headlessly; the pane closes itself when done: {task[:100]}")
 
@@ -839,7 +856,7 @@ def pane_cmd() -> None:
     KILLED_WRITER = None
     with store.locked(key):
         _set(store, key, status=Status.SELF_EXITING)
-        res = pull_into(store, key, box, worktree, model=cfg.model)
+        res = pull_into(store, key, box, worktree, model=model)
         if not res.error:
             cur = store.read(key) or rec
             emit(_summary(res))
@@ -913,13 +930,17 @@ def pane_closed_cmd() -> None:
             return
         if rec.status is Status.SELF_EXITING:
             if rec.last_patch:
-                summary = resume_apply(store, key, rec, model=cfg.model)
+                summary = resume_apply(store, key, rec, model=rec.model or cfg.model)
             elif not rec.sandbox_id:
                 summary = "nothing to pull"
             else:
                 summary = _summary(
                     pull_into(
-                        store, key, backend.box(rec.sandbox_id), rec.worktree, model=cfg.model
+                        store,
+                        key,
+                        backend.box(rec.sandbox_id),
+                        rec.worktree,
+                        model=rec.model or cfg.model,
                     )
                 )
                 cur = store.read(key) or rec
@@ -929,7 +950,9 @@ def pane_closed_cmd() -> None:
             cur = store.read(key) or rec
             summary += "; " + delete_or_orphan(store, key, backend, cur)
         elif rec.status in PULL_THEN_DELETE:
-            summary = teardown(store, key, backend, rec, explicit=False, model=cfg.model)
+            summary = teardown(
+                store, key, backend, rec, explicit=False, model=rec.model or cfg.model
+            )
         else:
             summary = f"unexpected status {rec.status.value}"
     notify("Cloudflare sandbox: pane closed", f"{rec.worktree}: {summary}")
@@ -971,7 +994,9 @@ def destroy_cmd() -> None:
                 if not _wait_dead(rec.pane_pid, rec.pane_pid_start, PANE_CLOSE_WAIT_S):
                     emit(f"pane pid {rec.pane_pid} still alive after {PANE_CLOSE_WAIT_S}s")
                 rec = store.read(key) or rec
-            summary = teardown(store, key, backend, rec, explicit=True, model=cfg.model)
+            summary = teardown(
+                store, key, backend, rec, explicit=True, model=rec.model or cfg.model
+            )
         result["summary"] = summary
         notify("Cloudflare sandbox: destroyed", f"{worktree}: {summary}")
 

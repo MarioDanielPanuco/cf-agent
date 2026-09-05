@@ -345,6 +345,7 @@ def _launch(
     worktree: str,
     task: str,
     deliver: str | None = None,
+    model: str | None = None,
     *,
     confirmed_by_user: bool = False,
     cfg: Any = None,
@@ -437,6 +438,7 @@ def _launch(
                     claim=claim,
                     deliver=mode,
                     task=task,
+                    model=model,
                 ),
             )
             store.unmap_panes_for(key)
@@ -472,6 +474,7 @@ def _launch(
             "pane_id": pane_id,
             "worktree": str(_disp(wt)),
             "deliver": mode,
+            "model": model or getattr(cfg, "model", None),
             "task": _clip(task, TASK_ECHO_MAX),
             "note": LAUNCH_NOTE,
             "orphans_swept": len(orphans),
@@ -798,9 +801,10 @@ def build_server() -> Any:
         task: str,
         confirmed_by_user: bool = False,
         deliver: str | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
         return _guarded(
-            lambda: _launch(worktree, task, deliver, confirmed_by_user=confirmed_by_user)
+            lambda: _launch(worktree, task, deliver, model, confirmed_by_user=confirmed_by_user)
         )
 
     @server.tool(name="list_sandboxes", description=LIST_DOC)

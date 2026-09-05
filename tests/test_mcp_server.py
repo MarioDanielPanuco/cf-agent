@@ -133,9 +133,9 @@ def deps(tmp_path: Path):
     }
 
 
-def launch(worktree, task="t", deliver=None, **deps):
+def launch(worktree, task="t", deliver=None, model=None, **deps):
     """`_launch` with the user-confirmation flag set, as the tests all intend."""
-    return mcp_server._launch(worktree, task, deliver, confirmed_by_user=True, **deps)
+    return mcp_server._launch(worktree, task, deliver, model, confirmed_by_user=True, **deps)
 
 
 def secrets_absent(obj) -> bool:
@@ -745,3 +745,21 @@ def test_destroy_uses_a_short_exec_timeout(tmp_path, deps, monkeypatch):
     monkeypatch.setattr(mcp_server.cli, "teardown", fake_teardown)
     mcp_server._destroy(str(repo), **deps)
     assert seen["exec_timeout"] == mcp_server.DESTROY_EXEC_TIMEOUT_S
+
+
+def test_launch_records_the_model_override(tmp_path, deps):
+    """`model` pins one sandbox to a model without touching config.toml."""
+    repo = make_repo(tmp_path)
+    out = launch(str(repo), "do a thing", model="openrouter/vendor/model-x", **deps)
+    assert out["ok"] is True, out
+    assert out["model"] == "openrouter/vendor/model-x"
+    assert deps["store"].read(out["key"]).model == "openrouter/vendor/model-x"
+    assert secrets_absent(out)
+
+
+def test_launch_without_model_falls_back_to_config(tmp_path, deps):
+    repo = make_repo(tmp_path, "r2")
+    out = launch(str(repo), "do a thing", **deps)
+    assert out["ok"] is True, out
+    assert deps["store"].read(out["key"]).model is None
+    assert out["model"] == deps["cfg"].model
