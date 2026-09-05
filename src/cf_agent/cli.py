@@ -143,9 +143,7 @@ def herdr_request(method: str, params: dict[str, Any], *, timeout: float = HERDR
     Only the line carrying our request id is the reply; notifications and other replies that
     Herdr may push first are skipped.
     """
-    path = os.environ.get("HERDR_SOCKET_PATH")
-    if not path:
-        raise HerdrError("no_socket", "HERDR_SOCKET_PATH is not set")
+    path = os.environ.get("HERDR_SOCKET_PATH") or str(Path.home() / ".config/herdr/herdr.sock")
     rid = uuid.uuid4().hex
     payload = (json.dumps({"id": rid, "method": method, "params": params}) + "\n").encode()
     try:
@@ -437,11 +435,21 @@ PROVISIONING_STALE_S = 60.0
 
 
 @cli.command("open")
-def open_cmd() -> None:
+@click.option(
+    "--worktree",
+    "worktree_opt",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Git worktree to mirror (default: the focused Herdr pane's worktree). "
+    "Use from a plain shell: `python -m cf_agent open --worktree .`",
+)
+def open_cmd(worktree_opt: Path | None) -> None:
     """Action: open OpenCode in a new sandbox for the current worktree."""
     result: dict[str, Any] = {}
     with action_result(result):
         ctx = herdr_context()
+        if worktree_opt is not None:
+            ctx = {**ctx, "workspace_cwd": str(worktree_opt), "focused_pane_cwd": str(worktree_opt)}
         try:
             worktree = resolve_worktree(ctx)
         except NotAWorktree as exc:
@@ -496,7 +504,6 @@ def open_cmd() -> None:
             "plugin_id": PLUGIN_ID,
             "entrypoint": PANE_ENTRYPOINT,
             "placement": "split",
-            "target_pane_id": ctx.get("focused_pane_id"),
             "direction": "right",
             "cwd": str(worktree),
             "env": {
@@ -506,6 +513,8 @@ def open_cmd() -> None:
             },
             "focus": True,
         }
+        if ctx.get("focused_pane_id"):
+            params["target_pane_id"] = ctx["focused_pane_id"]
         try:
             res = herdr_request("plugin.pane.open", params)
             pane_id = str(res["plugin_pane"]["pane"]["pane_id"])

@@ -518,9 +518,9 @@ def test_pane_remote_exit_pulls_applies_and_destroys(env, tmp_path, monkeypatch)
     res = invoke(["pane"])
     assert res.exit_code == 0, res.output
     box = env["backend"].created[0]
-    assert box.puts == ["/workspace/.cf-agent/upload.tar"]
+    assert box.puts == ["/workspace/.cf-agent/tty.py", "/workspace/.cf-agent/upload.tar"]
     assert box.ptys == [{"OPENROUTER_API_KEY": "ORSECRET"}]
-    assert box.conns[0].sent == [b"clear && opencode; exit\n"]
+    assert box.conns[0].sent == [cli.AGENT_LAUNCH.encode()]
     assert box.destroyed == 1
     assert (repo / "new.txt").read_text() == "hello\n"
     assert store_of(env).read(key) is None
@@ -636,7 +636,7 @@ def test_pane_lost_link_reconnects_then_exits(env, tmp_path, monkeypatch):
     assert res.exit_code == 0, res.output
     box = env["backend"].created[0]
     assert len(box.ptys) == 2
-    assert box.conns[1].sent == [b"clear && opencode -c; exit\n"]
+    assert box.conns[1].sent == [cli.AGENT_RECONNECT.encode()]
     assert "connection lost" in res.output
     assert store_of(env).read(key) is None
 
@@ -1662,3 +1662,16 @@ def test_open_still_blocks_on_fresh_provisioning_record(env, tmp_path):
     assert res.exit_code == 0
     assert "already open" in res.output
     assert st.read(key).claim == "old"
+
+
+def test_open_worktree_option_overrides_herdr_context(env, tmp_path, monkeypatch):
+    """`open --worktree PATH` works from a plain shell: no context JSON, no focused pane."""
+    repo = make_repo(tmp_path)
+    monkeypatch.delenv("HERDR_PLUGIN_CONTEXT_JSON", raising=False)
+    res = invoke(["open", "--worktree", str(repo)])
+    assert res.exit_code == 0, res.output
+    opens = [p for m, p in env["herdr"].calls if m == "plugin.pane.open"]
+    assert len(opens) == 1
+    assert opens[0]["cwd"] == str(repo)
+    assert "target_pane_id" not in opens[0]
+    assert store_of(env).read(state.key_for(repo)) is not None

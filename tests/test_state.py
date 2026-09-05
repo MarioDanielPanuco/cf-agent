@@ -42,10 +42,11 @@ def test_store_root_from_env(monkeypatch, tmp_path: Path):
     assert s.root == tmp_path / "s"
 
 
-def test_store_from_env_requires_var(monkeypatch):
+def test_store_from_env_defaults_to_herdr_layout(monkeypatch):
+    """A plain shell (no Herdr env) gets Herdr's default plugin state dir."""
     monkeypatch.delenv("HERDR_PLUGIN_STATE_DIR", raising=False)
-    with pytest.raises(state.StateError):
-        StateStore.from_env()
+    root = StateStore.from_env().root
+    assert str(root).endswith(".local/state/herdr/plugins/mdpan.cf-sandbox")
 
 
 # --- record / update --------------------------------------------------------------------

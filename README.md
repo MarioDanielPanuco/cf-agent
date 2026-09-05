@@ -93,6 +93,13 @@ herdr plugin action invoke destroy --plugin mdpan.cf-sandbox
 herdr plugin log list --plugin mdpan.cf-sandbox   # CF_AGENT_RESULT line + notifications
 ```
 
+Those use the cwd of the pane Herdr considers focused, which is not necessarily your
+shell's cwd. To open for an explicit directory from any shell (Herdr must be running):
+
+```sh
+~/Dev/cf-agent/.venv/bin/python -m cf_agent open --worktree ~/Dev/some-repo
+```
+
 ## Verbs (`python -m cf_agent <verb>` from the plugin's `.venv`)
 
 | verb          | who runs it              | what it does |
@@ -143,6 +150,9 @@ modified only by `git apply` after `git apply --check` passed.
 - `opencode -c` on reconnect is unverified against OpenCode 1.18.29; if the TUI rejects it, type
   `opencode` by hand.
 - Linux and macOS only. The OpenCode footer wraps at narrow split widths (cosmetic).
+- OpenCode is launched through a tiny wrapper that takes the sandbox pty as its controlling
+  terminal; without it the bridge shell has no job control, no process receives SIGWINCH, and
+  the TUI stays at whatever size the pane had at launch.
 
 ## End-to-end check (manual, before tagging)
 

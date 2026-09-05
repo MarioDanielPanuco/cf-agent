@@ -114,9 +114,10 @@ class StateStore:
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> StateStore:
         env = os.environ if env is None else env
-        root = env.get("HERDR_PLUGIN_STATE_DIR")
-        if not root:
-            raise StateError("HERDR_PLUGIN_STATE_DIR is not set")
+        # Herdr sets this for plugin processes; a plain shell gets Herdr's default layout.
+        root = env.get("HERDR_PLUGIN_STATE_DIR") or str(
+            Path.home() / ".local/state/herdr/plugins/mdpan.cf-sandbox"
+        )
         return cls(root)
 
     # -- paths ---------------------------------------------------------------------------

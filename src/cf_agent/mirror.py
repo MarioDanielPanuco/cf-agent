@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .agent import AGENT_CONFIG_FILE
+from .agent import AGENT_CONFIG_FILE, TTY_WRAPPER, TTY_WRAPPER_PATH
 from .bridge import MAX_UPLOAD_BYTES, REPO_DIR, UPLOAD_PATH
 from .provider import Box, ExecResult, ProviderError
 
@@ -225,6 +225,7 @@ def push(box: Box, worktree: Path, *, model: str, deny: tuple[str, ...] = DENY) 
         raise MirrorTooLarge(len(data), _top5(sizes))
     script = _push_script(_branch(top), _head_sha(top))
     try:
+        box.put(TTY_WRAPPER_PATH, TTY_WRAPPER.encode())  # see agent.py: SIGWINCH delivery
         box.put(UPLOAD_PATH, data)
         res = box.run(script)
     except ProviderError as exc:

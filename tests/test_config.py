@@ -149,10 +149,11 @@ def test_config_dir_from_env(monkeypatch, cdir: Path):
     assert c.bridge_key == "FILEBRIDGEKEY"
 
 
-def test_config_dir_env_missing(monkeypatch):
+def test_config_dir_env_missing_defaults_to_herdr_layout(monkeypatch):
+    """A plain shell (no Herdr env) resolves Herdr's default plugin config dir."""
     monkeypatch.delenv("HERDR_PLUGIN_CONFIG_DIR", raising=False)
-    with pytest.raises(ConfigError):
-        cfg.load(env=_clean_env())
+    d = cfg.config_dir(env=_clean_env())
+    assert str(d).endswith(".config/herdr/plugins/config/mdpan.cf-sandbox")
 
 
 def test_bad_toml_is_config_error(cdir: Path):

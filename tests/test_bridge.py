@@ -446,8 +446,11 @@ def test_ptyconn_abnormal_close_reports_1006():
 
 
 def test_agent_constants():
-    assert agent.AGENT_LAUNCH == "clear && opencode; exit\n"
-    assert agent.AGENT_RECONNECT == "clear && opencode -c; exit\n"
+    wrap = f"python3 {agent.TTY_WRAPPER_PATH}"
+    assert agent.AGENT_LAUNCH == f"clear && {wrap} opencode; exit\n"
+    assert agent.AGENT_RECONNECT == f"clear && {wrap} opencode -c; exit\n"
+    assert agent.TTY_WRAPPER_PATH.startswith("/workspace/.cf-agent/")
+    compile(agent.TTY_WRAPPER, "tty.py", "exec")  # the uploaded wrapper must at least parse
     assert agent.AGENT_CONFIG_FILE == "opencode.json"
     assert agent.HERDR_AGENT == "opencode"
 

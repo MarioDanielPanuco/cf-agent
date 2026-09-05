@@ -25,6 +25,11 @@ Measured against herdr 0.8.2 and the deployed bridge on 2026-09-04/05.
   TEXT resize sent to the dead PTY is answered with TEXT
   `{"type":"error","message":"Invalid control message"}`, and only a subsequent BINARY send
   makes the server close with code 1011. Real tty, TERM=xterm-256color, no job control.
+  The PTY shell has no controlling terminal, so a resize updates the winsize but delivers
+  SIGWINCH to nobody and a TUI keeps its launch size (measured: OpenCode stayed at 30 rows
+  after the pane grew to 50). A process that does `setsid()` + `TIOCSCTTY` + `tcsetpgrp`
+  on fd 0 does receive SIGWINCH (measured). The agent is therefore launched through
+  `agent.TTY_WRAPPER`, uploaded by `mirror.push` to `/workspace/.cf-agent/tty.py`.
   ~70 ms round trip.
 - Secret injection: `POST /v1/sandbox/:id/session {"id","cwd","env"}` then `/pty?session=id`
   gives a shell whose env already has the vars. Session id must match

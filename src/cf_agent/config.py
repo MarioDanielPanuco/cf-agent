@@ -78,10 +78,9 @@ class Config:
 
 def config_dir(env: dict[str, str] | None = None) -> Path:
     env = os.environ if env is None else env
+    # Herdr sets this for plugin processes; a plain shell gets Herdr's default layout.
     d = env.get("HERDR_PLUGIN_CONFIG_DIR")
-    if not d:
-        raise ConfigError("HERDR_PLUGIN_CONFIG_DIR is not set")
-    return Path(d)
+    return Path(d) if d else Path.home() / ".config/herdr/plugins/config/mdpan.cf-sandbox"
 
 
 def _ensure_dir(d: Path) -> None:

@@ -102,8 +102,8 @@ def test_push_tar_contents(tmp_path, capsys):
     box = FakeBox()
     push(box, repo, model="openrouter/x/y")
 
-    assert len(box.puts) == 1
-    path, data = box.puts[0]
+    assert [p for p, _ in box.puts] == [mirror.TTY_WRAPPER_PATH, mirror.UPLOAD_PATH]
+    path, data = box.puts[1]
     assert path == mirror.UPLOAD_PATH
     entries = tar_entries(data)
     names = set(entries)
@@ -130,7 +130,7 @@ def test_push_opencode_json_created_when_absent(tmp_path):
     repo = make_repo(tmp_path)
     box = FakeBox()
     push(box, repo, model="m")
-    assert json.loads(tar_read(box.puts[0][1], "repo/opencode.json")) == {"model": "m"}
+    assert json.loads(tar_read(box.puts[1][1], "repo/opencode.json")) == {"model": "m"}
 
 
 def test_push_linked_worktree_git_file_dropped(tmp_path):
@@ -140,7 +140,7 @@ def test_push_linked_worktree_git_file_dropped(tmp_path):
     assert (wt / ".git").is_file()
     box = FakeBox()
     push(box, wt, model="m")
-    names = set(tar_entries(box.puts[0][1]))
+    names = set(tar_entries(box.puts[1][1]))
     assert names == {"repo/a.txt", "repo/opencode.json"}
     assert "git init -q -b feature;" in box.runs[0]
 
@@ -428,7 +428,7 @@ def test_push_file_vanishing_between_enumerate_and_build_is_skipped(tmp_path, mo
     monkeypatch.setattr(mirror, "_check_size", check_then_delete)
     box = FakeBox()
     push(box, repo, model="m")
-    names = set(tar_entries(box.puts[0][1]))
+    names = set(tar_entries(box.puts[1][1]))
     assert names == {"repo/a.txt", "repo/opencode.json"}
     err = capsys.readouterr().err
     assert "gone.txt" in err and "gone2.txt" in err
@@ -442,7 +442,7 @@ def test_push_nested_repo_dir_warned_and_skipped(tmp_path, capsys):
     (nested / "inner.txt").write_text("x\n")
     box = FakeBox()
     push(box, repo, model="m")
-    names = set(tar_entries(box.puts[0][1]))
+    names = set(tar_entries(box.puts[1][1]))
     assert not any(n.startswith("repo/nested") for n in names)
     assert "nested/" in capsys.readouterr().err
 
