@@ -48,3 +48,13 @@ RUN useradd -m -s /bin/bash -d /home/sandbox sandbox \
 
 USER sandbox
 WORKDIR /workspace
+
+# Install OpenCode for the sandbox user. The installer drops the binary in
+# /home/sandbox/.opencode/bin; ENV PATH makes it visible to every process
+# (bash -lc exec and the PTY login shell alike), independent of rc files.
+RUN curl -fsSL https://opencode.ai/install | bash \
+    && /home/sandbox/.opencode/bin/opencode --version
+ENV PATH=/home/sandbox/.opencode/bin:/home/sandbox/.local/bin:$PATH
+# Per-user uv Python install dir so uv-managed interpreters are writable by
+# the sandbox user. The system python3 symlink above is unaffected.
+ENV UV_PYTHON_INSTALL_DIR=/home/sandbox/.local/share/uv/python
