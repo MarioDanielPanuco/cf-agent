@@ -870,9 +870,30 @@ def sweep_cmd() -> None:
 # -- status -------------------------------------------------------------------------------
 
 
+def _age(created_at: float | None) -> str:
+    """Human-readable age from a Unix timestamp, e.g. '2h5m' or '30s'."""
+    if created_at is None:
+        return "?"
+    secs = int(time.time() - created_at)
+    secs = max(secs, 0)
+    if secs < 60:
+        return f"{secs}s"
+    m, s = divmod(secs, 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    if h < 24:
+        return f"{h}h{m:02d}m"
+    d, h = divmod(h, 24)
+    return f"{d}d{h:02d}h"
+
+
 @cli.command("status")
-def status_cmd() -> None:
-    """Print records (redacted) and pool stats as JSON."""
+@click.option(
+    "--json", "as_json", is_flag=True, default=False, help="Print raw JSON (original format)."
+)
+def status_cmd(as_json: bool) -> None:
+    """Show sandbox records and pool stats. Human-readable by default; use --json for raw JSON."""
     records: list[dict[str, Any]] = []
     with contextlib.suppress(state.StateError):
         store = store_from_env()
@@ -882,7 +903,31 @@ def status_cmd() -> None:
         stats = make_backend(load_config()).pool_stats()
     except (ConfigError, ProviderError) as exc:
         stats = {"error": str(exc)}
-    click.echo(json.dumps({"records": records, "pool_stats": stats}, indent=2, sort_keys=True))
+
+    if as_json:
+        click.echo(json.dumps({"records": records, "pool_stats": stats}, indent=2, sort_keys=True))
+        return
+
+    # Human-readable output
+    if not records:
+        click.echo("no sandboxes")
+    else:
+        for rec in records:
+            pane_id = rec.get("pane_id") or "-"
+            sandbox_id = rec.get("sandbox_id") or "-"
+            status_val = rec.get("status", "?")
+            age = _age(rec.get("created_at"))
+            key = rec.get("key") or "-"
+            click.echo(f"{key}  {status_val}  pane={pane_id}  sandbox={sandbox_id}  age={age}")
+
+    if isinstance(stats, dict) and "error" not in stats:
+        # Bridge /v1/pool/stats fields: assigned, total, warm, maxInstances.
+        assigned = stats.get("assigned", "?")
+        max_inst = stats.get("maxInstances", "?")
+        click.echo(f"pool: {assigned}/{max_inst} assigned")
+    else:
+        err = stats.get("error", str(stats)) if isinstance(stats, dict) else str(stats)
+        click.echo(f"pool: unavailable ({err})")
 
 
 # ---------------------------------------------------------------- legacy one-shot `run`

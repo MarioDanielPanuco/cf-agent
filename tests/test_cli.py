@@ -136,7 +136,7 @@ class FakeBackend:
         self.create_exc = create_exc
         self.boxes = boxes or {}
         self.created: list[FakeBox] = []
-        self.stats = {"active": 1, "max": 3}
+        self.stats = {"assigned": 1, "maxInstances": 3}
 
     def create(self):
         if self.create_exc is not None:
@@ -568,7 +568,7 @@ def test_pane_capacity_error_exits_2_with_pool_stats(env, tmp_path, monkeypatch)
     env["backend"].create_exc = CapacityError(503, "capacity_exceeded", "full", "POST", "/v1")
     res = invoke(["pane"])
     assert res.exit_code == 2
-    assert "pool full" in res.output and '"max": 3' in res.output
+    assert "pool full" in res.output and '"maxInstances": 3' in res.output
 
 
 def test_pane_stdin_eof_writes_killed_and_exits_now(env, tmp_path, monkeypatch):
@@ -1128,10 +1128,10 @@ def test_sweep_skips_self_exiting_live_pid(env, tmp_path):
 
 def test_status_prints_records_and_pool_stats_as_json(env, tmp_path):
     seed(env, make_repo(tmp_path), status=Status.READY, sandbox_id="box-5")
-    res = invoke(["status"])
+    res = invoke(["status", "--json"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.output)
-    assert data["pool_stats"] == {"active": 1, "max": 3}
+    assert data["pool_stats"] == {"assigned": 1, "maxInstances": 3}
     assert len(data["records"]) == 1
     assert data["records"][0]["sandbox_id"] == "box-5"
     assert "BRIDGESECRET" not in res.output and "ORSECRET" not in res.output
@@ -1144,10 +1144,105 @@ def test_status_without_config_still_prints_records(env, tmp_path, monkeypatch):
         raise ConfigError("nope")
 
     monkeypatch.setattr(cli, "load_config", bad)
-    res = invoke(["status"])
+    res = invoke(["status", "--json"])
     assert res.exit_code == 0
     data = json.loads(res.output)
     assert data["records"] == [] and "error" in data["pool_stats"]
+
+
+# -- status human-readable output -------------------------------------------------------
+
+
+def test_status_human_one_line_per_record(env, tmp_path):
+    repo = make_repo(tmp_path)
+    seed(env, repo, status=Status.READY, sandbox_id="box-5", pane_id="pane-9")
+    res = invoke(["status"])
+    assert res.exit_code == 0, res.output
+    lines = res.output.splitlines()
+    # One record line + one pool line
+    assert len(lines) == 2
+    rec_line = lines[0]
+    assert "ready" in rec_line
+    assert "pane=pane-9" in rec_line
+    assert "sandbox=box-5" in rec_line
+    assert "age=" in rec_line
+    # The record key (worktree basename + hash) leads the line; it is not a secret.
+    assert rec_line.startswith(state.key_for(repo))
+
+
+def test_status_human_no_sandboxes(env, tmp_path):
+    res = invoke(["status"])
+    assert res.exit_code == 0, res.output
+    lines = res.output.splitlines()
+    assert lines[0] == "no sandboxes"
+    assert lines[1].startswith("pool:")
+
+
+def test_status_human_pool_line_shows_counts(env, tmp_path):
+    seed(env, make_repo(tmp_path), status=Status.READY, sandbox_id="box-5")
+    env["backend"].stats = {"assigned": 2, "maxInstances": 3}
+    res = invoke(["status"])
+    assert res.exit_code == 0, res.output
+    assert "pool: 2/3 assigned" in res.output
+
+
+def test_status_human_config_error_shows_unavailable(env, tmp_path, monkeypatch):
+    from cf_agent.config import ConfigError
+
+    def bad():
+        raise ConfigError("no config")
+
+    monkeypatch.setattr(cli, "load_config", bad)
+    res = invoke(["status"])
+    assert res.exit_code == 0, res.output
+    assert "pool: unavailable" in res.output
+    assert "no sandboxes" in res.output
+
+
+def test_status_human_missing_fields_use_dash(env, tmp_path):
+    """Records with no pane_id or sandbox_id render '-'."""
+    repo = make_repo(tmp_path)
+    seed(env, repo, status=Status.PROVISIONING)
+    res = invoke(["status"])
+    assert res.exit_code == 0, res.output
+    rec_line = res.output.splitlines()[0]
+    assert "pane=-" in rec_line
+    assert "sandbox=-" in rec_line
+
+
+def test_status_human_never_prints_secret_values(env, tmp_path):
+    """'Key values' in the invariant means secrets (bridge/OpenRouter keys), not record keys."""
+    repo = make_repo(tmp_path)
+    seed(env, repo, status=Status.READY, sandbox_id="box-5", pane_id="pane-9")
+    res = invoke(["status"])
+    assert res.exit_code == 0, res.output
+    cfg = fake_config()
+    for secret in (cfg.bridge_key, cfg.openrouter_key):
+        assert secret and secret not in res.output
+
+
+def test_status_human_multiple_records(env, tmp_path):
+    repo1 = make_repo(tmp_path, "r1")
+    repo2 = make_repo(tmp_path, "r2")
+    seed(env, repo1, status=Status.READY, sandbox_id="box-1", pane_id="pane-1")
+    seed(env, repo2, status=Status.KILLED, sandbox_id="box-2", pane_id="pane-2")
+    res = invoke(["status"])
+    assert res.exit_code == 0, res.output
+    lines = res.output.splitlines()
+    # 2 records + 1 pool line
+    assert len(lines) == 3
+    statuses = {line.split()[1] for line in lines[:2]}
+    assert statuses == {"ready", "killed"}
+
+
+def test_status_human_age_format(env, tmp_path, monkeypatch):
+    """_age formats seconds correctly."""
+    assert cli._age(None) == "?"
+    now = time.time()
+    assert cli._age(now - 30) == "30s"
+    assert cli._age(now - 90) == "1m30s"
+    assert cli._age(now - 3661) == "1h01m"
+    assert cli._age(now - 90061) == "1d01h"
 
 
 # ---------------------------------------------------------------- legacy `run` entry

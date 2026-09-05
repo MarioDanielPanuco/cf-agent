@@ -57,8 +57,10 @@ openrouter_key = "..."        # or env OPENROUTER_API_KEY; use a spend-capped ke
 model = "openrouter/anthropic/claude-sonnet-4.6"
 ```
 
-Env vars override file values (`CF_BRIDGE_URL`, `CF_BRIDGE_KEY`, `OPENROUTER_API_KEY`,
-`CF_AGENT_MODEL`). A `config.toml` that is group- or world-readable is refused with
+Values in `config.toml` win; env vars (`CF_BRIDGE_URL`, `CF_BRIDGE_KEY`, `OPENROUTER_API_KEY`,
+`CF_AGENT_MODEL`) fill in only what the file omits. The file is where your spend-capped
+OpenRouter key belongs, and a stray `OPENROUTER_API_KEY` in the shell that started Herdr
+must not silently replace it. A `config.toml` that is group- or world-readable is refused with
 `config.toml is group/world readable; chmod 600 <path>`. Every action's first stdout line is
 `CF_AGENT_RESULT: {json}` naming which source (`file` or `env`) each secret came from; no
 output, notification, state file, or exception ever contains a key value.
@@ -109,7 +111,7 @@ shell's cwd. To open for an explicit directory from any shell (Herdr must be run
 | `pane-closed` | `pane.closed` event      | Exits within ~30 ms when the closed pane is not ours. Otherwise, under the worktree lock: pull (patch always written; applied only if `--check` passes) then DELETE; a `self_exiting` record with a live pid is left alone, with a dead pid it resumes from `last_patch` without re-diffing. |
 | `destroy`     | action                   | If the pane is alive: `status=destroying`, `plugin.pane.close`, wait ≤ 2 s for the pid. Then pull → apply-if-check-passes → DELETE (explicit choice: DELETE even if the pull failed). |
 | `sweep`       | startup (≤ 20 s)         | Retry orphan DELETEs; DELETE (no pull) every sandbox whose pane pid is dead; prune patch files older than 30 days. |
-| `status`      | plain CLI                | Records (redacted) + `pool_stats()` as JSON. Needs no Herdr context. |
+| `status`      | plain CLI                | Human-readable: one line per record (status, pane id, sandbox id, age) then `pool: N/M assigned`; `no sandboxes` when empty. `--json` prints records (redacted) + `pool_stats()` as JSON. Needs no Herdr context. |
 | `run`         | plain CLI (legacy)       | The original one-shot `cf-agent --repo <url> --task <prompt>`; also reachable as `cf-agent run …`. |
 
 State lives under `$HERDR_PLUGIN_STATE_DIR`: `boxes/<key>.json` (+ `.lock`), `panes/<pane_id>`,
