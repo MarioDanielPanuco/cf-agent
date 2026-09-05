@@ -42,6 +42,7 @@ from . import config as _config
 from . import deliver as delivery
 from . import mirror, state
 from .agent import AGENT_LAUNCH, AGENT_RECONNECT, HERDR_AGENT
+from .agent import run_launch as agent_run_launch
 from .bridge import BridgeClient, CloudflareBox
 from .config import DELIVER_MODES, Config, ConfigError
 from .provider import Box, CapacityError, ProviderError
@@ -323,8 +324,15 @@ def _set(store: StateStore, key: str, **changes: Any) -> Record | None:
     return store.update(key, fn)
 
 
+SUMMARY_MAX = 72
+
+
 def _deliver_summary(rec: Record) -> str:
-    """PR/commit title. No task text reaches the plugin, so name the sandbox."""
+    """PR/commit title: the task when `open --task` gave one, else the sandbox id."""
+    task = (rec.task or "").strip().splitlines()
+    if task and task[0]:
+        head = task[0]
+        return head if len(head) <= SUMMARY_MAX else head[: SUMMARY_MAX - 1] + "…"
     return f"changes from sandbox {rec.sandbox_id or 'unknown'}"
 
 
@@ -528,7 +536,15 @@ PROVISIONING_STALE_S = 60.0
     help="How pulled changes come back: `pr` (branch + push + PR; default) or `apply` "
     "(git apply to this worktree). Overrides config.toml and CF_AGENT_DELIVER.",
 )
-def open_cmd(worktree_opt: Path | None, deliver_opt: str | None) -> None:
+@click.option(
+    "--task",
+    "task_opt",
+    default=None,
+    help="Run OpenCode headless on this task instead of opening the interactive TUI. The "
+    "pane closes itself when the task finishes, then the changes are delivered and the "
+    "sandbox destroyed. The task also becomes the branch/PR title.",
+)
+def open_cmd(worktree_opt: Path | None, deliver_opt: str | None, task_opt: str | None) -> None:
     """Action: open OpenCode in a new sandbox for the current worktree."""
     result: dict[str, Any] = {}
     with action_result(result):
@@ -588,6 +604,7 @@ def open_cmd(worktree_opt: Path | None, deliver_opt: str | None) -> None:
                     status=Status.PROVISIONING,
                     claim=claim,
                     deliver=deliver_mode,
+                    task=task_opt,
                 ),
             )
             store.unmap_panes_for(key)
@@ -602,6 +619,7 @@ def open_cmd(worktree_opt: Path | None, deliver_opt: str | None) -> None:
                 "HERDR_AGENT": HERDR_AGENT,
                 "CF_AGENT_WORKTREE": str(worktree),
                 "CF_AGENT_LAUNCH": claim,
+                **({"CF_AGENT_TASK": task_opt} if task_opt else {}),
             },
             "focus": True,
         }
@@ -740,7 +758,13 @@ def pane_cmd() -> None:
         emit(f"could not open PTY: {exc}; sandbox kept, run destroy")
         _pause()
         raise click.exceptions.Exit(1) from None
-    launch_bytes = AGENT_LAUNCH.encode()
+    # With a task, OpenCode runs headless and exits when it is done; the `; exit` in the
+    # launch line then ends the remote shell, which is REMOTE_EXIT: pull, deliver, destroy.
+    # The pane closes itself, so a task-mode sandbox needs no attention at all.
+    task = os.environ.get("CF_AGENT_TASK") or ""
+    launch_bytes = (agent_run_launch(task, cfg.model) if task else AGENT_LAUNCH).encode()
+    if task:
+        emit(f"running task headlessly; the pane closes itself when done: {task[:100]}")
 
     while True:
         reason = run_pty(conn, on_ready=lambda c=conn, b=launch_bytes: c.send(b))

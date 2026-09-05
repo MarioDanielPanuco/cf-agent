@@ -59,6 +59,9 @@ class Record:
     # "pr" | "apply"; written by `open`. Records that predate the field were opened under
     # apply semantics, hence the default.
     deliver: str = "apply"
+    # The task given at `open --task`, if any: the pane then runs OpenCode headless and
+    # closes itself when the task finishes. Also becomes the branch/PR summary.
+    task: str | None = None
 
     FIELDS = (
         "worktree",
@@ -74,6 +77,7 @@ class Record:
         "last_error",
         "next_retry_at",
         "deliver",
+        "task",
     )
 
     def __post_init__(self) -> None:

@@ -2052,3 +2052,53 @@ def test_pull_into_without_record_never_applies(env, tmp_path):
     assert res.changed and not res.applied and res.path is not None and res.path.is_file()
     assert not (repo / "new.txt").exists()
     assert git(repo, "status", "--porcelain") == ""
+
+
+# ---------------------------------------------------------------- task mode (auto-close)
+
+
+def test_open_task_stores_it_and_passes_it_to_the_pane(env, tmp_path):
+    repo = make_repo(tmp_path)
+    res = invoke(["open", "--worktree", str(repo), "--task", "add a parser test"])
+    assert res.exit_code == 0, res.output
+    opened = next(p for m, p in env["herdr"].calls if m == "plugin.pane.open")
+    assert opened["env"]["CF_AGENT_TASK"] == "add a parser test"
+    assert store_of(env).read(state.key_for(repo)).task == "add a parser test"
+
+
+def test_open_without_task_sets_no_task_env(env, tmp_path):
+    repo = make_repo(tmp_path)
+    assert invoke(["open", "--worktree", str(repo)]).exit_code == 0
+    opened = next(p for m, p in env["herdr"].calls if m == "plugin.pane.open")
+    assert "CF_AGENT_TASK" not in opened["env"]
+    assert store_of(env).read(state.key_for(repo)).task is None
+
+
+def test_pane_with_task_launches_headless_so_it_closes_itself(env, tmp_path, monkeypatch):
+    """Task mode must run `opencode run`, whose exit ends the shell (REMOTE_EXIT)."""
+    repo = make_repo(tmp_path)
+    prep_pane(env, repo, monkeypatch, [ExitReason.REMOTE_EXIT])
+    monkeypatch.setenv("CF_AGENT_TASK", "add a parser test")
+    assert invoke(["pane"]).exit_code == 0
+    sent = b"".join(env["backend"].boxes["box-1"].conns[0].sent).decode()
+    assert "opencode run" in sent and "'add a parser test'" in sent
+    assert sent.endswith("; exit\n")
+
+
+def test_pane_without_task_launches_the_tui(env, tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    prep_pane(env, repo, monkeypatch, [ExitReason.REMOTE_EXIT])
+    monkeypatch.delenv("CF_AGENT_TASK", raising=False)
+    assert invoke(["pane"]).exit_code == 0
+    assert env["backend"].boxes["box-1"].conns[0].sent == [cli.AGENT_LAUNCH.encode()]
+
+
+def test_deliver_summary_prefers_the_task():
+    rec = state.Record(worktree="/w", status=Status.READY, sandbox_id="box-9")
+    assert cli._deliver_summary(rec) == "changes from sandbox box-9"
+    assert cli._deliver_summary(rec.with_(task="add a parser test")) == "add a parser test"
+    long = "x" * 200
+    out = cli._deliver_summary(rec.with_(task=long))
+    assert len(out) == cli.SUMMARY_MAX and out.endswith("…")
+    multi = cli._deliver_summary(rec.with_(task="first line\nsecond line"))
+    assert multi == "first line"
