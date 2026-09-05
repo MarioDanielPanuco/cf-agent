@@ -138,6 +138,7 @@ shell's cwd. To open for an explicit directory from any shell (Herdr must be run
 |---------------|--------------------------|--------------|
 | `open`        | action                   | Resolve the worktree (workspace cwd's `git rev-parse --show-toplevel`; the focused pane's toplevel only if it lies outside it), refuse if a record for it is alive / provisioning / ready / self-exiting / destroying, retry orphan DELETEs, write `status=provisioning` + a launch claim + the delivery mode (`--deliver`, config, env, default `pr`), then `plugin.pane.open` a split to the right with `HERDR_AGENT=opencode`, `CF_AGENT_WORKTREE`, `CF_AGENT_LAUNCH`. |
 | `pane`        | pane entrypoint          | Installs SIGHUP/SIGTERM handlers before importing anything heavy, checks the claim (exit 3 on mismatch), creates the sandbox (exit 2 + pool stats when the pool is full), mirrors the worktree (tar → `/workspace/repo`, baseline commit + tag), opens the PTY with the OpenRouter key in the session env, types `clear && opencode`. On remote exit: pull → deliver per the record (`pr`: branch + push + PR, worktree untouched; `apply`: `git apply --check` → apply) → DELETE; the closing banner prints the PR URL, else the branch name, else the patch path. On pane close (stdin EOF): writes `status=killed` and exits at once; the hook finishes. On a lost link: `Enter` reconnects (`opencode -c`), `q` pulls and destroys. |
+| `fanout`      | you, from a shell        | Headless batch: no Herdr, no panes, no records. One disposable sandbox per task from `tasks.json`, capped at `--concurrency`, agent launched detached and polled every 15 s, `pull(apply=False)` per task, sandbox DELETEd in a `finally`. Then every patch that applies is committed in task-id order onto one `<branch-prefix>-<utc>` branch and pushed as one PR; a table goes to stdout and `<out>/report.json`. See [Fan-out](#fan-out-headless-batch-no-herdr). |
 | `pane-closed` | `pane.closed` event      | Exits within ~30 ms when the closed pane is not ours. Otherwise, under the worktree lock: pull (patch always written) → deliver per the record (`pr`: branch + push + PR; `apply`: applied only if `--check` passes) → DELETE; a `self_exiting` record with a live pid is left alone, with a dead pid it resumes from `last_patch` without re-diffing (and without a second branch when one already exists). The notification carries the PR URL / branch / patch path. |
 | `destroy`     | action                   | If the pane is alive: `status=destroying`, `plugin.pane.close`, wait ≤ 2 s for the pid. Then pull → deliver per the record (`pr`: branch + push + PR; `apply`: apply-if-check-passes) → DELETE (explicit choice: DELETE even if the pull failed). The notification carries the PR URL / branch / patch path. |
 | `sweep`       | startup (≤ 20 s)         | Retry orphan DELETEs; DELETE (no pull) every sandbox whose pane pid is dead; prune patch files older than 30 days. |
@@ -155,6 +156,66 @@ or when you explicitly chose `destroy`; a record is removed only after DELETE re
 otherwise it becomes `orphan` and is retried at the start of every verb; the worktree is
 modified only by `git apply` after `git apply --check` passed, and only when the record says
 `deliver=apply` — in `pr` mode the worktree is never modified.
+
+## Fan-out (headless batch, no Herdr)
+
+`open`/`pane` spend one Herdr pane and one worktree-keyed state record per sandbox, so a
+batch of 10-30 small tasks would need 10-30 panes and 10-30 git worktrees. `fanout` is the
+headless mode for that shape: no Herdr, no panes, no state records. Each task gets its own
+disposable sandbox and its own patch, and every patch that applies lands as one commit on
+one review branch.
+
+```sh
+.venv/bin/python -m cf_agent fanout --worktree . --tasks tasks.json \
+    --concurrency 4 --model openrouter/... --out ./fanout-out \
+    --budget-floor 0.50 --timeout 2400 --branch-prefix cf-agent/fanout
+```
+
+`tasks.json` is a JSON list; `model` is optional and overrides the run default per task:
+
+```json
+[
+  {"id": "drop-dead-code", "task": "Delete the unused helpers in src/util.py."},
+  {"id": "typo-docs", "task": "Fix typos in docs/.", "model": "openrouter/anthropic/claude-haiku-4.5"}
+]
+```
+
+Ids must be unique and match `[a-z0-9-]+`; a task must be non-empty and at most 8192 chars.
+The whole file is validated **before** anything is created — a bad file exits 2 having
+spent nothing.
+
+Per task: create a sandbox (retrying `capacity_exceeded` with jittered backoff for ~10 min,
+because a fan-out deliberately runs at the pool cap), `mirror.push` the same read-only
+worktree, launch OpenCode **detached** under `nohup` writing `$?` to
+`/workspace/.cf-agent/rc`, poll that file every 15 s (the poll doubles as the anti-eviction
+keepalive), then `mirror.pull(apply=False)` and DELETE the sandbox in a `finally`. Your
+checkout and index are never touched, on any path.
+
+Then `integrate` cuts a `<branch-prefix>-<utc>` branch from the **current HEAD** of
+`--worktree` in a temporary git worktree, applies each successful task's patch in task-id
+order (`git apply --check` first), commits each as `<task id>: <first line of the prompt>`,
+pushes, and opens **one** PR. Its body tables every task with status, model, wall time and
+commit, and lists the skipped ones with the reason. A patch that does not apply is skipped
+and reported, and its `.patch` file is kept for you to finish by hand. With no `origin` — or
+if `gh` fails — the branch stays local and the run says so.
+
+A final table goes to stdout and `<out>/report.json` holds the full record, including the
+last ~40 lines of each agent log as `log_tail_untrusted`: that text was produced inside a
+sandbox by a model reading repository content, so it is recorded as data and never steers
+control flow. No key material appears in the report, the table, or any error.
+
+Caveats:
+
+- **Pool cap.** `max_instances = 3` on the bridge, so `--concurrency 4` mostly buys you
+  backoff, not parallelism. Raise the cap first (`infra/`), and keep concurrency at or below
+  it or every extra worker just sits in `capacity_exceeded` retry.
+- **Budget floor.** Before each task the run calls `GET /api/v1/key` and, if the key's
+  `remaining` credit is below `--budget-floor`, refuses to start it (and every task after
+  it) with `skipped: budget floor`. Starting and ending credit are printed and recorded. An
+  uncapped key reports `limit: null`, so the floor cannot help — the spend cap on the
+  OpenRouter key is the real guard; the floor is only a courtesy stop.
+- Tasks share one worktree snapshot, so two tasks editing the same lines will conflict at
+  integration; the second one is skipped with its patch kept.
 
 ## Known limits
 

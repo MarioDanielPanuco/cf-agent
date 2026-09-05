@@ -25,11 +25,13 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -40,7 +42,7 @@ import click
 
 from . import config as _config
 from . import deliver as delivery
-from . import mirror, state
+from . import fanout, mirror, state
 from .agent import AGENT_LAUNCH, AGENT_RECONNECT, HERDR_AGENT
 from .agent import run_launch as agent_run_launch
 from .bridge import BridgeClient, CloudflareBox
@@ -1105,6 +1107,172 @@ def status_cmd(as_json: bool) -> None:
     else:
         err = stats.get("error", str(stats)) if isinstance(stats, dict) else str(stats)
         click.echo(f"pool: unavailable ({err})")
+
+
+def fanout_orphan_sink(store: StateStore, worktree: Path) -> Callable[[str, str, str], None]:
+    """A sink that turns a fan-out sandbox whose DELETE never succeeded into an `orphan`
+    record, so the existing recovery machinery (`retry_orphans`, run by every verb) reaps it.
+
+    Fan-out deliberately keeps no records for *running* tasks — one per worktree is the
+    record key, and a batch shares one worktree. A leaked sandbox is the one thing that must
+    outlive the batch: it holds a pool slot and bills until something DELETEs it, and
+    "never drop a sandbox id without a record" applies to fan-out like everything else. The
+    key is namespaced per (task, sandbox) so concurrent leaks cannot collide.
+    """
+
+    def sink(task_id: str, sandbox_id: str, error: str) -> None:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{task_id}-{sandbox_id}")[:100]
+        with contextlib.suppress(state.StateError, OSError):
+            store.update(
+                f"fanout-{safe}",
+                lambda _rec: Record(
+                    worktree=str(worktree),
+                    status=Status.ORPHAN,
+                    sandbox_id=sandbox_id,
+                    last_error=error,
+                    next_retry_at=time.time() + state.ORPHAN_RETRY_S,
+                ),
+            )
+
+    return sink
+
+
+# -- fanout -------------------------------------------------------------------------------
+
+
+@cli.command("fanout")
+@click.option(
+    "--worktree",
+    type=click.Path(path_type=Path, exists=True, file_okay=False),
+    required=True,
+    help="Git worktree to mirror into every sandbox (read-only: never modified).",
+)
+@click.option(
+    "--tasks",
+    "tasks_path",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    required=True,
+    help="JSON list of {id, task, model?}.",
+)
+@click.option("--concurrency", default=fanout.DEFAULT_CONCURRENCY, show_default=True)
+@click.option("--model", default=None, help="Default model (per-task `model` wins).")
+@click.option(
+    "--out",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Directory for patches and report.json (default: a fanout-<utc> dir under the "
+    "state store's patches/).",
+)
+@click.option("--budget-floor", default=fanout.DEFAULT_BUDGET_FLOOR, show_default=True)
+@click.option("--timeout", default=fanout.DEFAULT_TIMEOUT_S, show_default=True)
+@click.option("--branch-prefix", default=fanout.DEFAULT_BRANCH_PREFIX, show_default=True)
+def fanout_cmd(
+    worktree: Path,
+    tasks_path: Path,
+    concurrency: int,
+    model: str | None,
+    out: Path | None,
+    budget_floor: float,
+    timeout: int,
+    branch_prefix: str,
+) -> None:
+    """Run a batch of tasks headlessly, then integrate them onto one branch and PR it.
+
+    No Herdr, no panes, no state records: each task gets its own disposable sandbox and its
+    own patch, and every patch that applies lands as one commit on one review branch.
+    """
+    cfg = _config_or_exit()
+    try:
+        tasks = fanout.load_tasks(tasks_path)
+    except fanout.FanoutError as exc:
+        click.echo(f"cf-agent: {exc}", err=True)
+        raise click.exceptions.Exit(2) from None
+
+    if out is None:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        out = patch_dir(store_from_env()) / f"fanout-{stamp}"
+    out = Path(out)
+
+    def credit() -> dict[str, Any]:
+        return fanout.openrouter_credit(cfg.openrouter_key)
+
+    store = store_from_env()
+    cancel = threading.Event()
+
+    # Ctrl-C: cooperative. The pool joins its running workers no matter what, so the only way
+    # an interrupt stops a batch in less than `--timeout` is for the tasks themselves to
+    # notice, break out of the poll, pull and destroy. A second Ctrl-C restores the default
+    # handler, i.e. the user can still force a KeyboardInterrupt (and leak).
+    def _interrupt(signum: int, frame: Any) -> None:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        cancel.set()
+        click.echo("\ninterrupted: finishing running tasks (pull + destroy), starting no more")
+
+    with contextlib.suppress(ValueError):
+        signal.signal(signal.SIGINT, _interrupt)
+
+    try:
+        start_credit = credit()
+    except ProviderError as exc:
+        start_credit = {"error": f"{exc.status} {exc.code or '-'}"}
+    click.echo(f"credit at start: {start_credit}")
+    click.echo(f"{len(tasks)} task(s), concurrency {concurrency}, patches in {out}")
+
+    stats: dict[str, Any] = {}
+    results = fanout.run_fanout(
+        tasks,
+        worktree=worktree,
+        out_dir=out,
+        provider_factory=lambda: make_backend(cfg),
+        openrouter_key=cfg.openrouter_key,
+        model=model or cfg.model,
+        concurrency=concurrency,
+        timeout_s=timeout,
+        budget_floor=budget_floor,
+        credit_fn=credit,
+        cancel=cancel,
+        orphan_sink=fanout_orphan_sink(store, worktree),
+        stats=stats,
+    )
+    integ = fanout.integrate(worktree, results, branch_prefix=branch_prefix)
+    try:
+        end_credit = credit()
+    except ProviderError as exc:
+        end_credit = {"error": f"{exc.status} {exc.code or '-'}"}
+
+    report = fanout.write_report(
+        out, results, integ, credit_start=start_credit, credit_end=end_credit, batch=stats
+    )
+    click.echo("")
+    click.echo(fanout.format_table(results, integ))
+    click.echo("")
+    click.echo(f"credit at end: {end_credit}")
+    if integ.branch:
+        where = integ.pr_url or ("pushed to origin" if integ.pushed else "local only")
+        click.echo(f"branch {integ.branch}: {where}")
+    if integ.error:
+        click.echo(f"integration: {integ.error}")
+    for tid, reason in integ.skipped:
+        click.echo(f"not integrated: {tid}: {reason}")
+    click.echo(f"report: {report}")
+    if stats.get("credit_failures"):
+        click.echo(
+            f"budget guard: {stats['credit_failures']} credit lookup failure(s) "
+            f"(last {stats.get('credit_last_error')})"
+            + ("; stopped starting tasks" if stats.get("stopped") else "")
+        )
+    leaked = stats.get("leaked_sandboxes") or []
+    if leaked:
+        # Loud and last: each of these holds a pool slot and bills until it is DELETEd. They
+        # are recorded as orphans, so `cf-agent status` (or any verb) retries them.
+        click.echo("")
+        click.echo(
+            f"LEAKED SANDBOXES ({len(leaked)}): {' '.join(leaked)} — recorded as orphans; "
+            "run `cf-agent status` to retry the DELETEs",
+            err=True,
+        )
+    counts = fanout.summarise(results)
+    sys.exit(0 if counts.get("ok", 0) == len(results) else 1)
 
 
 # -- mcp ----------------------------------------------------------------------------------

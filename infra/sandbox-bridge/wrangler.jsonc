@@ -28,7 +28,7 @@
       // "standard-1" (4 vCPU / 8 GiB RAM) suits production workloads; drop to
       // "lite" to minimise cost when getting started.
       "instance_type": "standard-1",
-      "max_instances": 3
+      "max_instances": 20
     }
   ],
   "durable_objects": {
