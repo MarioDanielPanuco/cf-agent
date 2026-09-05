@@ -1266,7 +1266,7 @@ def test_run_is_a_subcommand():
 
 def test_group_help_lists_verbs():
     res = CliRunner().invoke(cli.cli, ["--help"])
-    for verb in ("open", "pane", "pane-closed", "destroy", "sweep", "status", "run"):
+    for verb in ("open", "pane", "pane-closed", "destroy", "sweep", "status", "setup", "run"):
         assert verb in res.output
 
 
@@ -1770,3 +1770,159 @@ def test_open_worktree_option_overrides_herdr_context(env, tmp_path, monkeypatch
     assert opens[0]["cwd"] == str(repo)
     assert "target_pane_id" not in opens[0]
     assert store_of(env).read(state.key_for(repo)) is not None
+
+
+# ---------------------------------------------------------------- setup
+
+
+def setup_invoke(tmp_path: Path, monkeypatch, extra_args=None, extra_env=None):
+    """Invoke `setup` with HOME and HERDR_PLUGIN_CONFIG_DIR pointed at tmp_path."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    # Plugin config dir under tmp so we don't touch the real one
+    cfg_dir = tmp_path / "plugin_cfg"
+    monkeypatch.setenv("HERDR_PLUGIN_CONFIG_DIR", str(cfg_dir))
+    args = [
+        "setup",
+        "--bridge-url",
+        "https://bridge.example",
+        "--bridge-key",
+        "SECRETBRIDGE",
+        "--openrouter-key",
+        "SECRETOR",
+    ] + (extra_args or [])
+    env_overrides = {"HOME": str(home), "HERDR_PLUGIN_CONFIG_DIR": str(cfg_dir)}
+    env_overrides.update(extra_env or {})
+    return (
+        CliRunner().invoke(cli.cli, args, env=env_overrides, catch_exceptions=False),
+        home,
+        cfg_dir,
+    )
+
+
+def test_setup_fresh_write(tmp_path, monkeypatch):
+    """Fresh run: creates config dir (0700), writes config.toml (0600), appends keybindings."""
+    res, home, cfg_dir = setup_invoke(tmp_path, monkeypatch)
+    assert res.exit_code == 0, res.output
+
+    cfg_path = cfg_dir / "config.toml"
+    assert cfg_path.exists()
+
+    import stat as _stat
+
+    dir_mode = _stat.S_IMODE(cfg_dir.stat().st_mode)
+    assert dir_mode == 0o700
+    file_mode = _stat.S_IMODE(cfg_path.stat().st_mode)
+    assert file_mode == 0o600
+
+    content = cfg_path.read_text()
+    assert 'bridge_url = "https://bridge.example"' in content
+    assert 'bridge_key = "SECRETBRIDGE"' in content
+    assert 'openrouter_key = "SECRETOR"' in content
+
+    herdr_cfg = home / ".config/herdr/config.toml"
+    assert herdr_cfg.exists()
+    herdr_text = herdr_cfg.read_text()
+    assert 'command = "mdpan.cf-sandbox.open"' in herdr_text
+    assert 'command = "mdpan.cf-sandbox.destroy"' in herdr_text
+
+    assert "wrote" in res.output
+    assert "appended" in res.output
+
+
+def test_setup_refuses_overwrite_without_force(tmp_path, monkeypatch):
+    """Second run without --force must fail with a clear error; config.toml is unchanged."""
+    res1, home, cfg_dir = setup_invoke(tmp_path, monkeypatch)
+    assert res1.exit_code == 0, res1.output
+
+    cfg_path = cfg_dir / "config.toml"
+    original = cfg_path.read_bytes()
+
+    # Second run without --force
+    env_overrides = {"HOME": str(home), "HERDR_PLUGIN_CONFIG_DIR": str(cfg_dir)}
+    res2 = CliRunner().invoke(
+        cli.cli,
+        [
+            "setup",
+            "--bridge-url",
+            "https://other.example",
+            "--bridge-key",
+            "OTHER",
+            "--openrouter-key",
+            "OTHER2",
+        ],
+        env=env_overrides,
+        catch_exceptions=False,
+    )
+    assert res2.exit_code != 0
+    assert "already exists" in res2.output
+    assert "--force" in res2.output
+    # File unchanged
+    assert cfg_path.read_bytes() == original
+
+
+def test_setup_force_overwrites(tmp_path, monkeypatch):
+    """--force allows overwriting an existing config.toml."""
+    res1, home, cfg_dir = setup_invoke(tmp_path, monkeypatch)
+    assert res1.exit_code == 0
+
+    env_overrides = {"HOME": str(home), "HERDR_PLUGIN_CONFIG_DIR": str(cfg_dir)}
+    res2 = CliRunner().invoke(
+        cli.cli,
+        [
+            "setup",
+            "--bridge-url",
+            "https://new.example",
+            "--bridge-key",
+            "NEWBRIDGE",
+            "--openrouter-key",
+            "NEWOR",
+            "--force",
+        ],
+        env=env_overrides,
+        catch_exceptions=False,
+    )
+    assert res2.exit_code == 0, res2.output
+    cfg_path = cfg_dir / "config.toml"
+    content = cfg_path.read_text()
+    assert 'bridge_url = "https://new.example"' in content
+
+
+def test_setup_idempotent_keybinding_append(tmp_path, monkeypatch):
+    """Running setup twice does not duplicate [[keys.command]] blocks."""
+    res1, home, cfg_dir = setup_invoke(tmp_path, monkeypatch)
+    assert res1.exit_code == 0
+
+    env_overrides = {"HOME": str(home), "HERDR_PLUGIN_CONFIG_DIR": str(cfg_dir)}
+    res2 = CliRunner().invoke(
+        cli.cli,
+        [
+            "setup",
+            "--bridge-url",
+            "https://bridge.example",
+            "--bridge-key",
+            "SECRETBRIDGE",
+            "--openrouter-key",
+            "SECRETOR",
+            "--force",
+        ],
+        env=env_overrides,
+        catch_exceptions=False,
+    )
+    assert res2.exit_code == 0, res2.output
+
+    herdr_cfg = home / ".config/herdr/config.toml"
+    herdr_text = herdr_cfg.read_text()
+    # Each command should appear exactly once
+    assert herdr_text.count('command = "mdpan.cf-sandbox.open"') == 1
+    assert herdr_text.count('command = "mdpan.cf-sandbox.destroy"') == 1
+    assert "already present" in res2.output
+
+
+def test_setup_no_key_value_in_stdout(tmp_path, monkeypatch):
+    """Key values (secrets) must never appear in stdout."""
+    res, _home, _cfg_dir = setup_invoke(tmp_path, monkeypatch)
+    assert res.exit_code == 0, res.output
+    assert "SECRETBRIDGE" not in res.output
+    assert "SECRETOR" not in res.output

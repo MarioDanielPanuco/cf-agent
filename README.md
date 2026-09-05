@@ -43,7 +43,23 @@ herdr plugin list            # mdpan.cf-sandbox should be listed and enabled
 
 ## Config
 
-Print the plugin's config directory and create `config.toml` there, mode `0600`:
+Run `setup` (or create the file manually):
+
+```sh
+python -m cf_agent setup \
+  --bridge-url https://cloudflare-sandbox-bridge.<sub>.workers.dev \
+  --bridge-key  <SANDBOX_API_KEY> \
+  --openrouter-key <spend-capped-key>
+```
+
+`setup` creates the plugin config dir (mode 0700) and writes `config.toml` (mode 0600) from the
+supplied options, each falling back to its matching env var (`CF_BRIDGE_URL`, `CF_BRIDGE_KEY`,
+`OPENROUTER_API_KEY`, `CF_AGENT_MODEL`). It refuses to overwrite an existing `config.toml`
+unless `--force` is given, and appends the two `[[keys.command]]` keybinding blocks below to
+`~/.config/herdr/config.toml` (skipping any block whose `command` is already present). Key
+values are always redacted in output.
+
+To create or edit the file manually instead:
 
 ```sh
 d="$(herdr plugin config-dir mdpan.cf-sandbox)"; mkdir -p "$d"; chmod 700 "$d"
@@ -112,6 +128,7 @@ shell's cwd. To open for an explicit directory from any shell (Herdr must be run
 | `destroy`     | action                   | If the pane is alive: `status=destroying`, `plugin.pane.close`, wait ≤ 2 s for the pid. Then pull → apply-if-check-passes → DELETE (explicit choice: DELETE even if the pull failed). |
 | `sweep`       | startup (≤ 20 s)         | Retry orphan DELETEs; DELETE (no pull) every sandbox whose pane pid is dead; prune patch files older than 30 days. |
 | `status`      | plain CLI                | Human-readable: one line per record (status, pane id, sandbox id, age) then `pool: N/M assigned`; `no sandboxes` when empty. `--json` prints records (redacted) + `pool_stats()` as JSON. Needs no Herdr context. |
+| `setup`       | plain CLI (one-time)     | Create the plugin config dir (mode 0700) and write `config.toml` (mode 0600) from `--bridge-url`, `--bridge-key`, `--openrouter-key`, `--model` (each falling back to the matching env var). Refuses to overwrite an existing `config.toml` unless `--force`. Appends the two `[[keys.command]]` keybinding blocks from the Keybinding section to `~/.config/herdr/config.toml` if a block with the same `command` is not already present. Prints what it wrote with key values redacted. |
 | `run`         | plain CLI (legacy)       | The original one-shot `cf-agent --repo <url> --task <prompt>`; also reachable as `cf-agent run …`. |
 
 State lives under `$HERDR_PLUGIN_STATE_DIR`: `boxes/<key>.json` (+ `.lock`), `panes/<pane_id>`,

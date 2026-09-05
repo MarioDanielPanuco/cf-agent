@@ -1,6 +1,6 @@
 """`python -m cf_agent <verb>` — Herdr plugin verbs, config loading, the Herdr NDJSON helper.
 
-Verbs: open, pane, pane-closed, destroy, sweep, status, and the legacy one-shot `run`
+Verbs: open, pane, pane-closed, destroy, sweep, status, setup, and the legacy one-shot `run`
 (`cf-agent --repo --task`, still reachable through the `cf-agent` script entry).
 
 Invariants (spec "Error handling invariants"):
@@ -928,6 +928,131 @@ def status_cmd(as_json: bool) -> None:
     else:
         err = stats.get("error", str(stats)) if isinstance(stats, dict) else str(stats)
         click.echo(f"pool: unavailable ({err})")
+
+
+# ---------------------------------------------------------------- setup
+
+_HERDR_KEYBINDINGS = [
+    {
+        "command": "mdpan.cf-sandbox.open",
+        "block": (
+            "[[keys.command]]\n"
+            'key = "prefix+o"\n'
+            'type = "plugin_action"\n'
+            'command = "mdpan.cf-sandbox.open"\n'
+            'description = "Cloudflare sandbox: open OpenCode"\n'
+        ),
+    },
+    {
+        "command": "mdpan.cf-sandbox.destroy",
+        "block": (
+            "[[keys.command]]\n"
+            'key = "prefix+shift+o"\n'
+            'type = "plugin_action"\n'
+            'command = "mdpan.cf-sandbox.destroy"\n'
+            'description = "Cloudflare sandbox: pull diff and destroy"\n'
+        ),
+    },
+]
+
+
+def _keybinding_present(text: str, command: str) -> bool:
+    """Return True if a [[keys.command]] block with the given command value is in text."""
+    in_block = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "[[keys.command]]":
+            in_block = True
+        elif stripped.startswith("[[") and stripped.endswith("]]"):
+            in_block = False
+        if in_block and stripped == f'command = "{command}"':
+            return True
+    return False
+
+
+@cli.command("setup")
+@click.option("--bridge-url", envvar="CF_BRIDGE_URL", default=None, help="Bridge URL.")
+@click.option("--bridge-key", envvar="CF_BRIDGE_KEY", default=None, help="Bridge API key.")
+@click.option(
+    "--openrouter-key", envvar="OPENROUTER_API_KEY", default=None, help="OpenRouter API key."
+)
+@click.option(
+    "--model",
+    envvar="CF_AGENT_MODEL",
+    default=_config.DEFAULT_MODEL,
+    show_default=True,
+    help="Model name.",
+)
+@click.option("--force", is_flag=True, default=False, help="Overwrite an existing config.toml.")
+def setup_cmd(
+    bridge_url: str | None,
+    bridge_key: str | None,
+    openrouter_key: str | None,
+    model: str,
+    force: bool,
+) -> None:
+    """Create the plugin config dir and write config.toml; append keybindings to Herdr config."""
+    # --- resolve config dir and path ------------------------------------------------
+    cfg_dir = _config.config_dir()
+    cfg_path = cfg_dir / _config.CONFIG_NAME
+
+    # --- validate required options --------------------------------------------------
+    missing = []
+    if not bridge_url:
+        missing.append("--bridge-url / CF_BRIDGE_URL")
+    if not bridge_key:
+        missing.append("--bridge-key / CF_BRIDGE_KEY")
+    if not openrouter_key:
+        missing.append("--openrouter-key / OPENROUTER_API_KEY")
+    if missing:
+        raise click.UsageError("missing required values: " + ", ".join(missing))
+
+    # --- refuse to overwrite without --force ----------------------------------------
+    if cfg_path.exists() and not force:
+        raise click.ClickException(f"{cfg_path} already exists; use --force to overwrite.")
+
+    # --- create config dir (mode 0700) ----------------------------------------------
+    if not cfg_dir.exists():
+        cfg_dir.mkdir(parents=True, mode=0o700)
+    os.chmod(cfg_dir, 0o700)
+
+    # --- write config.toml (mode 0600) ----------------------------------------------
+    toml_content = (
+        f'bridge_url = "{bridge_url}"\n'
+        f'bridge_key = "{bridge_key}"\n'
+        f'openrouter_key = "{openrouter_key}"\n'
+        f'model = "{model}"\n'
+    )
+    fd = os.open(str(cfg_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, toml_content.encode())
+    finally:
+        os.close(fd)
+    os.chmod(cfg_path, 0o600)
+
+    click.echo(f"wrote {cfg_path}")
+    click.echo(f"  bridge_url      = {bridge_url}")
+    click.echo("  bridge_key      = <redacted>")
+    click.echo("  openrouter_key  = <redacted>")
+    click.echo(f"  model           = {model}")
+
+    # --- append keybindings to ~/.config/herdr/config.toml if not already present ---
+    herdr_cfg = Path.home() / ".config/herdr/config.toml"
+    herdr_cfg.parent.mkdir(parents=True, exist_ok=True)
+    existing = herdr_cfg.read_text(encoding="utf-8") if herdr_cfg.exists() else ""
+
+    for kb in _HERDR_KEYBINDINGS:
+        if _keybinding_present(existing, kb["command"]):
+            click.echo(
+                f"keybinding command={kb['command']!r} already present in {herdr_cfg};"
+                " nothing appended"
+            )
+        else:
+            block_text = "\n" + kb["block"]
+            with herdr_cfg.open("a", encoding="utf-8") as f:
+                f.write(block_text)
+            existing += block_text
+            click.echo(f"appended [[keys.command]] command={kb['command']!r} to {herdr_cfg}")
 
 
 # ---------------------------------------------------------------- legacy one-shot `run`
