@@ -1,7 +1,7 @@
-"""`$HERDR_PLUGIN_CONFIG_DIR/config.toml` + env overrides.
+"""`$HERDR_PLUGIN_CONFIG_DIR/config.toml` first, env vars as fallback.
 
 Secrets: `bridge_key` (env `CF_BRIDGE_KEY`) and `openrouter_key` (env `OPENROUTER_API_KEY`).
-Non-secrets: `bridge_url` (`CF_BRIDGE_URL`), `model` (`CF_AGENT_MODEL`). Env wins over file.
+Non-secrets: `bridge_url` (`CF_BRIDGE_URL`), `model` (`CF_AGENT_MODEL`). File wins over env.
 The file must not be group/world readable (ssh semantics). `Config.redacted()` is the only
 printable form; `str`/`repr` never contain key values, and neither does any exception raised
 here.
@@ -124,13 +124,17 @@ def load(config_dir_: str | Path | None = None, *, env: dict[str, str] | None = 
 
     values: dict[str, str] = {}
     sources: dict[str, Source] = {}
+    # File first, env as fallback. The file is where the spend-capped OpenRouter key lives; a
+    # stray `OPENROUTER_API_KEY` in the shell that started Herdr must not silently replace it
+    # (live finding 2026-09-05: sessions billed to the uncapped shell key while the capped
+    # key in config.toml sat unused).
     for name, env_name in ENV_NAMES.items():
-        if env.get(env_name):
-            values[name] = env[env_name]
-            sources[name] = "env"
-        elif data.get(name):
+        if data.get(name):
             values[name] = data[name]
             sources[name] = "file"
+        elif env.get(env_name):
+            values[name] = env[env_name]
+            sources[name] = "env"
     for name in REQUIRED:
         if name not in values:
             raise MissingSecret(name, path)

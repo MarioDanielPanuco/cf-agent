@@ -167,7 +167,9 @@ openrouter_key = "..."        # or env OPENROUTER_API_KEY; use a spend-capped ke
 model = "openrouter/anthropic/claude-sonnet-4.6"
 ```
 
-Env vars override file values. Loading stats the file; if `mode & 0o077 != 0`, refuse with
+File values win; env vars fill in only what the file omits (changed 2026-09-05 after sessions
+were billed to an uncapped shell key while the capped key in the file sat unused). Loading
+stats the file; if `mode & 0o077 != 0`, refuse with
 "config.toml is group/world readable; chmod 600 <path>" (ssh semantics). `Config.redacted()`
 is the only printable form; `str`/`repr` never contain key values.
 `dataclasses.asdict(cfg)` (and `fields()`-driven serialisation) is forbidden: it would

@@ -1,4 +1,4 @@
-"""config.py: toml + env overrides, mode check, dir 0700, redaction, sources."""
+"""config.py: toml first, env fallback, mode check, dir 0700, redaction, sources."""
 
 from __future__ import annotations
 
@@ -60,7 +60,8 @@ def test_group_or_world_readable_refused(cdir: Path, mode: int):
     assert "FILEBRIDGEKEY" not in str(ei.value)
 
 
-def test_env_overrides_file(cdir: Path):
+def test_file_wins_over_env(cdir: Path):
+    """The file holds the spend-capped key; a stray shell export must not replace it."""
     _write(cdir)
     c = cfg.load(
         cdir,
@@ -71,15 +72,24 @@ def test_env_overrides_file(cdir: Path):
             CF_AGENT_MODEL="openrouter/a/b",
         ),
     )
-    assert c.bridge_url == "https://other"
-    assert c.bridge_key == "ENVBRIDGE"
+    assert c.bridge_key == "FILEBRIDGEKEY"
+    assert c.openrouter_key != "ENVOR"
+    assert c.sources() == {"bridge_key": "file", "openrouter_key": "file"}
+
+
+def test_env_fills_in_what_the_file_omits(cdir: Path):
+    (cdir / "config.toml").write_text('bridge_url = "https://f"\nbridge_key = "FILEBRIDGEKEY"\n')
+    (cdir / "config.toml").chmod(0o600)
+    c = cfg.load(cdir, env=_clean_env(OPENROUTER_API_KEY="ENVOR", CF_AGENT_MODEL="openrouter/a/b"))
+    assert c.bridge_key == "FILEBRIDGEKEY"
     assert c.openrouter_key == "ENVOR"
     assert c.model == "openrouter/a/b"
-    assert c.sources() == {"bridge_key": "env", "openrouter_key": "env"}
+    assert c.sources() == {"bridge_key": "file", "openrouter_key": "env"}
 
 
 def test_sources_name_file_or_env_per_secret(cdir: Path):
-    _write(cdir)
+    text = "\n".join(line for line in FILE.splitlines() if not line.startswith("openrouter_key"))
+    _write(cdir, text)
     c = cfg.load(cdir, env=_clean_env(OPENROUTER_API_KEY="ENVOR"))
     assert c.sources() == {"bridge_key": "file", "openrouter_key": "env"}
 
